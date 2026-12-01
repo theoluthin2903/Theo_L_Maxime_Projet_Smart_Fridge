@@ -1,9 +1,25 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.core import mailer
+from app.core.session import get_token_from_request, get_user_from_token, revoke_sessions
+from app.db.database import SessionLocal
 from app.web.layout import render_page
 
 router = APIRouter()
+
+# Affiché seulement si l'envoi d'emails est activé.
+DEVICE_LINK_FORM = """
+                <p class="mt-6">Connexion bloquée sur un nouvel appareil ? Recevez un lien par email, puis ouvrez-le sur cet appareil.</p>
+                <form data-json-form="/auth/device-link" class="auth-form">
+                    <div class="field">
+                        <label for="device-email">Email</label>
+                        <input id="device-email" name="email" type="email" autocomplete="email" required />
+                    </div>
+                    <button type="submit" class="btn btn-secondary">Recevoir un lien</button>
+                    <div class="message message--hidden" role="status"></div>
+                </form>
+"""
 
 
 def render_auth_page() -> HTMLResponse:
@@ -36,6 +52,7 @@ def render_auth_page() -> HTMLResponse:
                     <button type="submit" class="btn btn-primary">Se connecter</button>
                     <div id="login-message" class="message message--hidden"></div>
                 </form>
+                <!-- device-link -->
             </div>
 
             <div class="auth-card auth-card--dark">
@@ -61,118 +78,52 @@ def render_auth_page() -> HTMLResponse:
             </div>
         </section>
 
-        <script>
-            function attachPasswordToggle(button) {
-                const target = document.getElementById(button.dataset.target);
-                if (!target) return;
-                button.addEventListener('click', () => {
-                    const show = target.type === 'password';
-                    target.type = show ? 'text' : 'password';
-                    button.textContent = show ? 'Masquer' : 'Voir';
-                });
-            }
+        """.replace("<!-- device-link -->", DEVICE_LINK_FORM if mailer.is_enabled() else "")
+    )
 
-            function clearAuthForms() {
-                const forms = ['login-form', 'register-form'];
-                forms.forEach((formId) => {
-                    const form = document.getElementById(formId);
-                    if (form) {
-                        form.reset();
-                    }
-                });
-            }
 
-            document.querySelectorAll('.password-toggle').forEach(attachPasswordToggle);
-            localStorage.removeItem('smartfridge_token');
-            clearAuthForms();
-            window.addEventListener('pageshow', clearAuthForms);
+def render_link_page(title: str, text: str, endpoint: str, button: str, fields: str = "") -> HTMLResponse:
+    """Page ouverte depuis un email. Rien n'est validé à l'ouverture, car certaines
+    messageries visitent les liens : il faut cliquer sur le bouton."""
+    return render_page(f"{title} | Smart Fridge", "/login", f"""
+        <section class="auth-shell">
+            <div class="auth-card auth-card--green">
+                <div class="auth-badge">Smart Fridge</div>
+                <h1>{title}</h1>
+                <p>{text}</p>
+                <form data-json-form="{endpoint}" data-with-token class="auth-form">
+                    {fields}
+                    <button type="submit" class="btn btn-primary">{button}</button>
+                    <div class="message message--hidden" role="status"></div>
+                </form>
+                <p><a href="/login">Aller à la page de connexion</a></p>
+            </div>
+        </section>
+    """)
 
-            function formatErrorMessage(detail) {
-                if (!detail) return 'Une erreur est survenue.';
 
-                if (typeof detail === 'string') return detail;
-
-                if (Array.isArray(detail)) {
-                    const firstError = detail[0];
-                    if (firstError && typeof firstError === 'object') {
-                        if (firstError.msg) return String(firstError.msg).replace(/^Value error, /, '');
-                        if (firstError.message) return firstError.message;
-                    }
-                    return detail.map(item => typeof item === 'string' ? item : (item?.msg || 'Erreur')).join(' ');
-                }
-
-                if (typeof detail === 'object') {
-                    if (detail.msg) return detail.msg;
-                    if (detail.message) return detail.message;
-                }
-
-                return 'Une erreur est survenue.';
-            }
-
-            async function submitAuthForm(formId, endpoint, messageId, successText) {
-                const form = document.getElementById(formId);
-                const messageBox = document.getElementById(messageId);
-                const submitButton = form.querySelector('button[type="submit"]');
-
-                form.addEventListener('submit', async (event) => {
-                    event.preventDefault();
-                    const formData = new FormData(form);
-                    const payload = Object.fromEntries(formData.entries());
-                    if (formId === 'login-form') {
-                        payload.remember_me = document.getElementById('remember-me')?.checked === true;
-                    }
-
-                    if (formId === 'register-form' && payload.password && payload.password.length < 8) {
-                        messageBox.textContent = 'Le mot de passe doit contenir au moins 8 caractères.';
-                        messageBox.className = 'message message--error';
-                        return;
-                    }
-
-                    submitButton.disabled = true;
-                    submitButton.textContent = 'Chargement...';
-                    messageBox.className = 'message message--hidden';
-
-                    try {
-                        const response = await fetch(endpoint, {
-                            method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify(payload),
-                            credentials: 'include'
-                        });
-
-                        const result = await response.json().catch(() => ({}));
-                        if (!response.ok) {
-                            throw new Error(formatErrorMessage(result.detail));
-                        }
-
-                        // Le jeton reste uniquement dans le cookie HttpOnly posé par le serveur :
-                        // il n'est jamais copié dans le stockage du navigateur, où un script pourrait le lire.
-                        localStorage.removeItem('smartfridge_token');
-                        sessionStorage.removeItem('smartfridge_token');
-
-                        messageBox.textContent = successText;
-                        messageBox.className = 'message message--success';
-                        form.reset();
-
-                        if (formId === 'login-form') {
-                            window.location.href = '/';
-                        } else {
-                            window.location.href = '/login';
-                        }
-                    } catch (error) {
-                        messageBox.textContent = error.message;
-                        messageBox.className = 'message message--error';
-                    } finally {
-                        submitButton.disabled = false;
-                        submitButton.textContent = formId === 'login-form' ? 'Se connecter' : "S'inscrire";
-                    }
-                });
-            }
-
-            submitAuthForm('login-form', '/auth/login', 'login-message', 'Connexion réussie. Redirection...');
-            submitAuthForm('register-form', '/auth/register', 'register-message', 'Compte créé avec succès. Redirection...');
-        </script>
+@router.get("/verify-email", response_class=HTMLResponse)
+def verify_email_page():
+    return render_link_page(
+        "Confirmer mon inscription",
+        "Saisissez le mot de passe choisi à l'inscription. Si vous n'avez pas demandé de compte, fermez cette page.",
+        "/auth/verify-email",
+        "Créer mon compte",
         """
+                    <div class="field">
+                        <label for="verify-password">Mot de passe</label>
+                        <input id="verify-password" name="password" type="password" autocomplete="current-password" required />
+                    </div>""",
+    )
+
+
+@router.get("/trust-device", response_class=HTMLResponse)
+def trust_device_page():
+    return render_link_page(
+        "Utiliser cet appareil",
+        "Ne continuez que si vous avez demandé ce lien. Vous devrez ensuite saisir votre mot de passe.",
+        "/auth/trust-device",
+        "Reconnaître cet appareil",
     )
 
 
@@ -182,7 +133,15 @@ def login_page():
 
 
 @router.post("/logout")
-def logout():
+def logout(request: Request):
+    # Effacer le cookie ne suffit pas : un jeton copié resterait valable.
+    # Cela déconnecte donc le compte sur tous ses appareils.
+    with SessionLocal() as db:
+        user = get_user_from_token(db, get_token_from_request(request))
+        if user:
+            revoke_sessions(user)
+            db.commit()
+
     response = RedirectResponse(url="/login", status_code=302)
     response.delete_cookie(key="access_token")
     return response

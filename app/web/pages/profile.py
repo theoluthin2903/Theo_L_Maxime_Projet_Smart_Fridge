@@ -1,12 +1,13 @@
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
-from jose import JWTError, jwt
+from pydantic import ValidationError
 
-from app.core.jwt import ALGORITHM, SECRET_KEY
 from app.core.metabolism import compute_bmr_tdee
+from app.core.session import current_user_id
 from app.db.database import SessionLocal
 from app.db.models import UserDB
-from app.web.layout import get_token_from_request, render_page, require_auth
+from app.models.profile import CompleteProfile, is_complete_profile
+from app.web.layout import render_page, require_auth
 
 router = APIRouter()
 
@@ -24,18 +25,6 @@ GOAL_OPTIONS = [
 ]
 
 
-def get_user_id_from_cookie(request: Request):
-    token = get_token_from_request(request)
-    if not token:
-        return None
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        return int(user_id) if user_id is not None else None
-    except (JWTError, ValueError, TypeError):
-        return None
-
-
 def _options_html(options, selected):
     return "".join(
         f'<option value="{value}"{" selected" if value == selected else ""}>{label}</option>'
@@ -44,10 +33,7 @@ def _options_html(options, selected):
 
 
 def _nutrition_block(user: UserDB | None) -> str:
-    has_full_profile = bool(
-        user and all([user.age, user.weight, user.height, user.sex, user.activity, user.goal])
-    )
-    if not has_full_profile:
+    if not is_complete_profile(user):
         return """
             <p class="text-slate-600">
                 Complète et enregistre le formulaire ci-dessus pour voir apparaître ici ton
@@ -89,7 +75,7 @@ def _nutrition_block(user: UserDB | None) -> str:
     """
 
 
-def _render_profile_body(user: UserDB | None, message: str = "") -> str:
+def _render_profile_body(user: UserDB | None, message: str = "", error: bool = False) -> str:
     age = user.age if user and user.age is not None else ""
     weight = user.weight if user and user.weight is not None else ""
     height = user.height if user and user.height is not None else ""
@@ -97,8 +83,9 @@ def _render_profile_body(user: UserDB | None, message: str = "") -> str:
     activity = user.activity if user else ""
     goal = user.goal if user else ""
 
+    colors = "bg-red-100 text-red-700" if error else "bg-green-100 text-green-700"
     feedback = (
-        f'<p class="mb-4 rounded-xl bg-green-100 px-4 py-3 font-semibold text-green-700">{message}</p>'
+        f'<p class="mb-4 rounded-xl px-4 py-3 font-semibold {colors}">{message}</p>'
         if message
         else ""
     )
@@ -107,6 +94,7 @@ def _render_profile_body(user: UserDB | None, message: str = "") -> str:
         <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
             <h1 class="mb-5 text-3xl font-bold text-slate-800">Profil</h1>
             {feedback}
+            <p class="mb-4"><a href="/password" class="font-semibold text-green-700">🔑 Changer mon mot de passe</a></p>
             <form method="post" action="/profile" class="grid gap-4 md:grid-cols-2">
                 <div class="flex flex-col gap-2">
                     <label for="age" class="font-semibold text-slate-700">Âge</label>
@@ -123,12 +111,12 @@ def _render_profile_body(user: UserDB | None, message: str = "") -> str:
                 </div>
                 <div class="flex flex-col gap-2">
                     <label for="weight" class="font-semibold text-slate-700">Poids (kg)</label>
-                    <input id="weight" name="weight" type="number" step="0.1" min="1" value="{weight}" required
+                    <input id="weight" name="weight" type="number" step="0.1" min="1" max="500" value="{weight}" required
                         class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 outline-none focus:border-green-500" />
                 </div>
                 <div class="flex flex-col gap-2">
                     <label for="height" class="font-semibold text-slate-700">Taille (cm)</label>
-                    <input id="height" name="height" type="number" step="0.1" min="1" value="{height}" required
+                    <input id="height" name="height" type="number" step="0.1" min="30" max="260" value="{height}" required
                         class="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 outline-none focus:border-green-500" />
                 </div>
                 <div class="flex flex-col gap-2">
@@ -164,11 +152,12 @@ def _render_profile_body(user: UserDB | None, message: str = "") -> str:
 
 @router.get("/profile", response_class=HTMLResponse)
 def profile_page(request: Request):
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     with SessionLocal() as db:
         user = db.query(UserDB).filter(UserDB.id == user_id).first() if user_id else None
         if user_id:
-            body = _render_profile_body(user)
+            changed = request.query_params.get("password") == "changed"
+            body = _render_profile_body(user, message="Mot de passe changé avec succès." if changed else "")
         else:
             body = """
                 <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
@@ -191,18 +180,18 @@ def profile_page(request: Request):
 @router.post("/profile", response_class=HTMLResponse)
 def update_profile(
     request: Request,
-    age: int = Form(...),
-    sex: str = Form(...),
-    weight: float = Form(...),
-    height: float = Form(...),
-    activity: str = Form(...),
-    goal: str = Form(...),
+    age: str = Form(""),
+    sex: str = Form(""),
+    weight: str = Form(""),
+    height: str = Form(""),
+    activity: str = Form(""),
+    goal: str = Form(""),
 ):
     redirect = require_auth(request)
     if redirect:
         return redirect
 
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     if not user_id:
         return RedirectResponse(url="/login", status_code=302)
 
@@ -211,12 +200,20 @@ def update_profile(
         if not user:
             return RedirectResponse(url="/login", status_code=302)
 
-        user.age = age
-        user.sex = sex
-        user.weight = weight
-        user.height = height
-        user.activity = activity
-        user.goal = goal
+        try:
+            profile = CompleteProfile.model_validate({
+                "age": age, "sex": sex, "weight": weight,
+                "height": height, "activity": activity, "goal": goal,
+            })
+        except ValidationError:
+            page = render_page("Profil", "/profile", _render_profile_body(
+                user, message="Profil invalide : vérifiez les valeurs saisies. Rien n'a été modifié.", error=True,
+            ), request)
+            page.status_code = 400
+            return page
+
+        for field, value in profile.model_dump().items():
+            setattr(user, field, value)
         db.add(user)
         db.commit()
         db.refresh(user)

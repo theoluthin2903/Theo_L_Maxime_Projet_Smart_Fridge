@@ -1,20 +1,21 @@
 from html import escape
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from app.core.session import current_user_id
 from app.db.database import SessionLocal
 from app.db.models import NotificationDB
+from app.models.fields import FormId
 from app.web.layout import render_page
 from app.web.notifications import sync_notifications
-from app.web.pages.fridge import get_user_id_from_cookie
 
 router = APIRouter()
 
 
 @router.get("/notifications", response_class=HTMLResponse)
 def notifications_page(request: Request, view: str = "all"):
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     if user_id is None:
         return RedirectResponse("/login", status_code=302)
     uid = int(user_id)
@@ -44,8 +45,8 @@ def notifications_page(request: Request, view: str = "all"):
 
 
 @router.post("/notifications/read")
-def read_notification(request: Request, notification_id: int = Form(...)):
-    user_id = get_user_id_from_cookie(request)
+def read_notification(request: Request, notification_id: FormId):
+    user_id = current_user_id(request)
     if user_id is not None:
         with SessionLocal() as db:
             row = db.query(NotificationDB).filter(NotificationDB.id == notification_id, NotificationDB.user_id == int(user_id)).first()
@@ -57,7 +58,7 @@ def read_notification(request: Request, notification_id: int = Form(...)):
 
 @router.post("/notifications/read-all")
 def read_all_notifications(request: Request):
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     if user_id is not None:
         with SessionLocal() as db:
             db.query(NotificationDB).filter(NotificationDB.user_id == int(user_id), NotificationDB.is_read == 0).update({NotificationDB.is_read: 1})

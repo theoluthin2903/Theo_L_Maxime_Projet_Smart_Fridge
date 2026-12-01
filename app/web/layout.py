@@ -1,56 +1,51 @@
 from html import escape
 from fastapi import FastAPI, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
-from jose import JWTError, jwt
 
-from app.core.jwt import ALGORITHM, SECRET_KEY
+from app.core.session import current_user_id, must_change_password
 from app.db.database import SessionLocal
 from app.db.models import UserDB
-
-
-def get_token_from_request(request: Request) -> str | None:
-    token = request.cookies.get("access_token")
-    if token:
-        return token
-
-    auth_header = request.headers.get("authorization")
-    if auth_header and auth_header.lower().startswith("bearer "):
-        return auth_header.split(" ", 1)[1]
-
-    return None
 
 
 def require_auth(request: Request) -> RedirectResponse | None:
     if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
         return None
 
-    token = get_token_from_request(request)
-    if not token:
+    if current_user_id(request) is None:
         return RedirectResponse(url="/login", status_code=302)
 
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        if not payload.get("sub"):
-            return RedirectResponse(url="/login", status_code=302)
-    except JWTError:
-        return RedirectResponse(url="/login", status_code=302)
+    return None
 
+
+def check_request(request: Request) -> RedirectResponse | None:
+    redirect = require_auth(request)
+    if redirect:
+        return redirect
+    # Mot de passe trop faible : seule la page pour le changer reste accessible.
+    if request.url.path != "/password" and must_change_password(request):
+        return RedirectResponse(url="/password", status_code=303)
     return None
 
 
 def register_auth_middleware(app: FastAPI) -> None:
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
-        public_paths = {"/login", "/auth/login", "/auth/register", "/docs", "/openapi.json"}
+        # /logout reste accessible avec un jeton révoqué, pour pouvoir effacer le cookie.
+        public_paths = {
+            "/login", "/logout", "/verify-email", "/trust-device", "/profile/me", "/docs", "/openapi.json",
+        }
         path = request.url.path
 
-        if path.startswith("/static") or path in public_paths:
+        # /auth/* et /profile/me vérifient eux-mêmes la session (réponses JSON).
+        if path.startswith("/static/") or path in public_paths:
             return await call_next(request)
 
         if path.startswith("/auth/"):
             return await call_next(request)
 
-        redirect = require_auth(request)
+        # La vérification lit la base : hors de la boucle async pour ne pas la bloquer.
+        redirect = await run_in_threadpool(check_request, request)
         if redirect:
             return redirect
 
@@ -83,62 +78,19 @@ def nav(active: str, is_admin: bool = False, unread_count: int = 0) -> str:
     return "".join(html)
 
 
-def get_user_email_from_request(request: Request) -> str | None:
-    token = get_token_from_request(request)
-    if not token:
-        return None
-
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        if not user_id:
-            return None
-        user_id = int(user_id)
-
-        with SessionLocal() as db:
-            user = db.query(UserDB).filter(UserDB.id == user_id).first()
-            if user:
-                return user.email
-    except (JWTError, ValueError, TypeError):
-        return None
-
-    return None
-
-
-def is_admin_from_request(request: Request) -> bool:
-    token = get_token_from_request(request)
-    if not token:
-        return False
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        if not user_id:
-            return False
-        with SessionLocal() as db:
-            user = db.query(UserDB).filter(UserDB.id == int(user_id)).first()
-            return bool(user and user.is_admin)
-    except (JWTError, ValueError, TypeError):
-        return False
-
-
 def render_page(title: str, active: str, body: str, request: Request | None = None) -> HTMLResponse:
-    # Une seule lecture Supabase pour le bandeau utilisateur + le rôle admin.
-    # Avant, chaque page faisait deux requêtes identiques vers users.
+    # Une seule lecture pour le bandeau utilisateur + le rôle admin, en plus de
+    # la vérification de session (faite une fois par requête HTTP).
     if request is not None:
         user_email = None
         is_admin = False
-        token = get_token_from_request(request)
-        if token:
-            try:
-                payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-                user_id = int(payload.get("sub"))
-                with SessionLocal() as db:
-                    user = db.query(UserDB).filter(UserDB.id == user_id).first()
-                    if user:
-                        user_email = user.email
-                        is_admin = bool(user.is_admin)
-            except (JWTError, ValueError, TypeError):
-                pass
+        user_id = current_user_id(request)
+        if user_id is not None:
+            with SessionLocal() as db:
+                user = db.query(UserDB).filter(UserDB.id == user_id).first()
+                if user:
+                    user_email = user.email
+                    is_admin = bool(user.is_admin)
         is_logged_in = bool(user_email)
         unread_count = 0
         if is_logged_in and user_id:
@@ -176,7 +128,6 @@ def render_page(title: str, active: str, body: str, request: Request | None = No
         <button
             type="button"
             id="theme-toggle"
-            onclick="toggleTheme()"
             class="mt-4 flex w-full items-center justify-between rounded-xl bg-white/10 px-4 py-3 font-semibold text-white transition hover:bg-white/15"
         >
             <span>Mode sombre</span>
@@ -194,35 +145,8 @@ def render_page(title: str, active: str, body: str, request: Request | None = No
             <meta charset="UTF-8" />
             <meta name="viewport" content="width=device-width, initial-scale=1.0" />
             <title>{title}</title>
-            <script>
-                (function () {{
-                    var stored = localStorage.getItem('theme');
-                    var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                    var theme = stored || (prefersDark ? 'dark' : 'light');
-                    if (theme === 'dark') {{
-                        document.documentElement.classList.add('dark');
-                    }}
-                }})();
-            </script>
-            <script src="https://cdn.tailwindcss.com"></script>
-            <script>
-                tailwind.config = {{
-                    darkMode: 'class',
-                    theme: {{
-                        extend: {{
-                            colors: {{
-                                brand: {{
-                                    50: '#f0fdf4',
-                                    100: '#dcfce7',
-                                    600: '#16a34a',
-                                    700: '#15803d',
-                                    800: '#166534'
-                                }}
-                            }}
-                        }}
-                    }}
-                }}
-            </script>
+            <script src="/static/theme.js?v=1"></script>
+            <script src="/static/app.js?v=2" defer></script>
             <link rel="stylesheet" href="/static/styles.css?v=11" />
             <style>
                 /* Visiteur : les formulaires de modification sont visibles mais inutilisables. */
@@ -239,13 +163,15 @@ def render_page(title: str, active: str, body: str, request: Request | None = No
                     cursor: not-allowed;
                 }}
             </style>
+            <!-- Après styles.css, comme le faisait le CDN. Voir tools/tailwind/tailwind.config.js. -->
+            <link rel="stylesheet" href="/static/tailwind.css?v=2" />
         </head>
         <body class="bg-green-50 text-slate-800 antialiased transition-colors duration-200 dark:bg-slate-900 dark:text-slate-100 {visitor_class}">
             <div class="flex min-h-screen flex-col md:flex-row">
                 <aside class="w-full bg-gradient-to-b from-green-800 to-green-600 p-6 text-white transition-colors duration-200 dark:from-slate-800 dark:to-slate-950 md:w-64">
                     <div class="mobile-header-row">
                         <div class="mb-8 text-2xl font-black mobile-brand">Smart Fridge</div>
-                        <button type="button" id="mobile-menu-toggle" class="mobile-menu-toggle" aria-label="Ouvrir le menu" aria-expanded="false" onclick="toggleMobileMenu()">
+                        <button type="button" id="mobile-menu-toggle" class="mobile-menu-toggle" aria-label="Ouvrir le menu" aria-expanded="false">
                             <span></span><span></span><span></span>
                         </button>
                     </div>
@@ -265,43 +191,6 @@ def render_page(title: str, active: str, body: str, request: Request | None = No
                     </div>
                 </main>
             </div>
-            <script>
-                function toggleTheme() {{
-                    var isDark = document.documentElement.classList.toggle('dark');
-                    localStorage.setItem('theme', isDark ? 'dark' : 'light');
-                    updateThemeIcon();
-                }}
-                function updateThemeIcon() {{
-                    var icon = document.getElementById('theme-toggle-icon');
-                    if (icon) {{
-                        icon.textContent = document.documentElement.classList.contains('dark') ? '🌙' : '☀️';
-                    }}
-                }}
-                function toggleMobileMenu() {{
-                    var menu = document.getElementById('mobile-menu');
-                    var button = document.getElementById('mobile-menu-toggle');
-                    if (!menu || !button) return;
-                    var opened = menu.classList.toggle('is-open');
-                    button.classList.toggle('is-open', opened);
-                    button.setAttribute('aria-expanded', opened ? 'true' : 'false');
-                }}
-                document.addEventListener('DOMContentLoaded', function () {{
-                    updateThemeIcon();
-                    document.querySelectorAll('#mobile-menu nav a').forEach(function (link) {{
-                        link.addEventListener('click', function () {{
-                            if (window.innerWidth < 768) {{
-                                var menu = document.getElementById('mobile-menu');
-                                var button = document.getElementById('mobile-menu-toggle');
-                                if (menu) menu.classList.remove('is-open');
-                                if (button) {{
-                                    button.classList.remove('is-open');
-                                    button.setAttribute('aria-expanded', 'false');
-                                }}
-                            }}
-                        }});
-                    }});
-                }});
-            </script>
         </body>
         </html>
         """

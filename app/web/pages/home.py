@@ -3,14 +3,15 @@ from datetime import date
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-from app.web.layout import get_token_from_request, require_auth, render_page
+from app.core.session import current_user_id
+from app.web.layout import require_auth, render_page
 
 router = APIRouter()
 
 
 @router.get("/", response_class=HTMLResponse)
 def home_page(request: Request):
-    if not get_token_from_request(request):
+    if current_user_id(request) is None:
         return RedirectResponse(url="/login", status_code=302)
 
     redirect = require_auth(request)
@@ -37,6 +38,12 @@ def home_page(request: Request):
                 ✅ Journée enregistrée dans Supabase !{date_part}{expired_part}
             </div>
         """
+    elif request.query_params.get("busy") == "1":
+        next_day_notice = """
+            <div class="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 font-semibold text-amber-800">
+                Cette demande n'a pas changé la journée : un passage est peut-être déjà en cours. Vérifiez la date. Réessayez si besoin.
+            </div>
+        """
 
     body = f"""
         <section class="space-y-6">
@@ -49,7 +56,7 @@ def home_page(request: Request):
                         <div class="mt-6 flex flex-wrap gap-3">
                             <a href="/fridge" class="rounded-xl bg-green-700 px-5 py-3 font-bold text-white shadow-sm transition hover:bg-green-800">🧊 Ouvrir mon frigo</a>
                             <a href="/recipes" class="rounded-xl border border-green-200 bg-white px-5 py-3 font-bold text-green-700 shadow-sm transition hover:bg-green-50 dark:border-slate-600 dark:bg-slate-800 dark:text-green-300 dark:hover:bg-slate-700">🍳 Voir les recettes</a>
-                            <form method="post" action="/fridge/next-day" onsubmit="return confirm('Passer à la journée suivante ? Le frigo et la nutrition du jour seront sauvegardés dans Supabase, la date avancera d’un jour et les produits périmés seront retirés du frigo.');">
+                            <form method="post" action="/fridge/next-day" data-confirm="Passer à la journée suivante ? Le frigo et la nutrition du jour seront sauvegardés dans Supabase, la date avancera d’un jour et les produits périmés seront retirés du frigo.">
                                 <button type="submit" class="rounded-xl border border-amber-200 bg-white px-5 py-3 font-bold text-amber-700 shadow-sm transition hover:bg-amber-50 dark:border-slate-600 dark:bg-slate-800 dark:text-amber-300 dark:hover:bg-slate-700">⏭️ Passer à la journée suivante</button>
                             </form>
                         </div>

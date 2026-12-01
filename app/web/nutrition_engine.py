@@ -17,11 +17,24 @@ from typing import Optional
 import httpx
 from pydantic import BaseModel, model_validator
 from dotenv import load_dotenv
+from fastapi.concurrency import run_in_threadpool
+
+from app.core import external_limits
+from app.core.external_limits import ExternalLimitError, TTLCache
 
 load_dotenv()
 
 USDA_API_KEY = os.getenv("USDA_API_KEY")
 USDA_SEARCH_URL = "https://api.nal.usda.gov/fdc/v1/foods/search"
+
+# Les valeurs USDA changent très peu : sans ce cache, afficher 12 recettes pouvait
+# lancer jusqu'à 240 recherches à chaque visite.
+_INGREDIENT_CACHE = TTLCache(max_entries=2000)
+_INGREDIENT_CACHE_TTL = 24 * 3600
+_FAILURE_TTL = 60
+_MAX_PARALLEL_LOOKUPS = 10
+_MISSING = object()
+_FAILED = object()  # panne récente
 
 UK_TO_US_INGREDIENT_MAP: dict[str, str] = {
     "aubergine": "eggplant",
@@ -62,13 +75,19 @@ UK_TO_US_INGREDIENT_MAP: dict[str, str] = {
 class UsdaLookupError(Exception):
     """Erreur volontairement distincte pour les pannes réseau/API USDA."""
 
-    def __init__(self, message: str, *, is_rate_limited: bool = False, is_timeout: bool = False):
+    def __init__(
+        self, message: str, *, is_rate_limited: bool = False, is_timeout: bool = False, is_permanent: bool = False
+    ):
         super().__init__(message)
+        # L'USDA refuse ce terme précis : réessayer ne changerait rien.
+        self.is_permanent = is_permanent
         self.is_rate_limited = is_rate_limited
         self.is_timeout = is_timeout
 
 
-async def _usda_search_async(client: httpx.AsyncClient, term: str, *, retries: int = 2) -> dict:
+async def _usda_search_async(
+    client: httpx.AsyncClient, term: str, *, retries: int = 2, user_id: int | None = None
+) -> dict:
     """Interroge l'USDA de façon asynchrone.
 
     Gère explicitement :
@@ -76,6 +95,8 @@ async def _usda_search_async(client: httpx.AsyncClient, term: str, *, retries: i
     - le code 429 "Too Many Requests", avec un petit backoff exponentiel
       avant de réessayer, comme demandé dans le brief (partie D) ;
     - toute autre erreur HTTP, remontée sans faire planter le pipeline.
+
+    Chaque tentative compte dans les plafonds (ExternalLimitError si atteints).
     """
     if not USDA_API_KEY:
         raise UsdaLookupError("USDA_API_KEY manquante")
@@ -89,6 +110,7 @@ async def _usda_search_async(client: httpx.AsyncClient, term: str, *, retries: i
 
     last_error: Exception | None = None
     for attempt in range(retries + 1):
+        await run_in_threadpool(external_limits.spend, "usda", user_id)
         try:
             response = await client.get(USDA_SEARCH_URL, params=params, timeout=8)
             if response.status_code == 429:
@@ -105,7 +127,10 @@ async def _usda_search_async(client: httpx.AsyncClient, term: str, *, retries: i
                 continue
             raise UsdaLookupError(f"Timeout USDA pour « {term} »", is_timeout=True) from exc
         except httpx.HTTPStatusError as exc:
-            raise UsdaLookupError(f"Erreur USDA {exc.response.status_code} pour « {term} »") from exc
+            status = exc.response.status_code
+            raise UsdaLookupError(
+                f"Erreur USDA {status} pour « {term} »", is_permanent=status in (400, 404)
+            ) from exc
         except httpx.RequestError as exc:
             last_error = exc
             if attempt < retries:
@@ -145,12 +170,21 @@ def _extract_usda_nutrient(nutrients: list[dict], nutrient_id: int) -> float:
     return 0.0
 
 
-async def get_ingredient_nutrition_per_100g_async(client: httpx.AsyncClient, ingredient_name: str) -> Optional[dict]:
+async def get_ingredient_nutrition_per_100g_async(
+    client: httpx.AsyncClient, ingredient_name: str, user_id: int | None = None
+) -> Optional[dict]:
     """Renvoie les valeurs USDA pour 100 g d'un ingrédient, ou None si introuvable.
 
     Essaie d'abord le nom tel quel (TheMealDB), puis le mapping UK -> US en
     repli si l'USDA ne renvoie rien (piège n°4 du brief).
     """
+    cache_key = ingredient_name.strip().lower()
+    cached = _INGREDIENT_CACHE.get(cache_key, _MISSING)
+    if cached is _FAILED:
+        raise UsdaLookupError(f"USDA indisponible récemment pour « {ingredient_name} »")
+    if cached is not _MISSING:
+        return cached
+
     tried = [ingredient_name]
     mapped = UK_TO_US_INGREDIENT_MAP.get(ingredient_name.strip().lower())
     if mapped:
@@ -159,9 +193,10 @@ async def get_ingredient_nutrition_per_100g_async(client: httpx.AsyncClient, ing
     last_error: UsdaLookupError | None = None
     for term in tried:
         try:
-            data = await _usda_search_async(client, term)
+            data = await _usda_search_async(client, term, user_id=user_id)
         except UsdaLookupError as exc:
-            last_error = exc
+            if not exc.is_permanent:
+                last_error = exc
             continue
 
         foods = data.get("foods") or []
@@ -169,7 +204,7 @@ async def get_ingredient_nutrition_per_100g_async(client: httpx.AsyncClient, ing
             continue
 
         nutrients = foods[0].get("foodNutrients", [])
-        return {
+        result = {
             "matched_name": foods[0].get("description", term),
             "used_uk_us_mapping": term != ingredient_name,
             "calories": _extract_usda_energy_kcal(nutrients),
@@ -177,10 +212,41 @@ async def get_ingredient_nutrition_per_100g_async(client: httpx.AsyncClient, ing
             "glucides": _extract_usda_nutrient(nutrients, 1005),
             "lipides": _extract_usda_nutrient(nutrients, 1004),
         }
+        _INGREDIENT_CACHE.set(cache_key, result, _INGREDIENT_CACHE_TTL)
+        return result
 
     if last_error is not None:
+        # Une panne n'est pas « ingrédient inconnu » : le total serait faux.
         print(f"[nutrition_engine] {last_error}")
+        _INGREDIENT_CACHE.set(cache_key, _FAILED, _FAILURE_TTL)
+        raise last_error
+    _INGREDIENT_CACHE.set(cache_key, None, _INGREDIENT_CACHE_TTL)
     return None
+
+
+class _IngredientLookups:
+    """Recherches d'une même page : chaque ingrédient une seule fois, 10 en parallèle."""
+
+    def __init__(self, client: httpx.AsyncClient, user_id: int | None):
+        self._client = client
+        self._user_id = user_id
+        self._semaphore = asyncio.Semaphore(_MAX_PARALLEL_LOOKUPS)
+        self._tasks: dict[str, asyncio.Task] = {}
+
+    async def get(self, name: str) -> tuple[Optional[dict], bool]:
+        """Renvoie (valeurs ou None, recherche impossible à cause d'un plafond ou d'une panne)."""
+        key = name.strip().lower()
+        if key not in self._tasks:
+            self._tasks[key] = asyncio.create_task(self._fetch(name))
+        return await self._tasks[key]
+
+    async def _fetch(self, name: str) -> tuple[Optional[dict], bool]:
+        async with self._semaphore:
+            try:
+                nutrition = await get_ingredient_nutrition_per_100g_async(self._client, name, self._user_id)
+                return nutrition, False
+            except (ExternalLimitError, UsdaLookupError):
+                return None, True
 
 
 _FRACTIONS = {"¼": 0.25, "½": 0.5, "¾": 0.75, "⅓": 1 / 3, "⅔": 2 / 3}
@@ -311,24 +377,26 @@ class RecipeIngredients(BaseModel):
         return data
 
 
-async def compute_recipe_nutrition_async(client: httpx.AsyncClient, meal: dict) -> dict:
+async def compute_recipe_nutrition_async(lookups: _IngredientLookups, meal: dict) -> dict:
     """Calcule les apports réels (calories/macros) d'une recette TheMealDB en
     interrogeant l'USDA pour chaque ingrédient EN PARALLÈLE (asyncio.gather).
+
+    « limited » vaut True si un plafond ou une panne a empêché une recherche : le
+    total est alors incomplet et ne doit être ni enregistré ni proposé.
     """
     ingredients = RecipeIngredients.model_validate(meal).items
     if not ingredients:
-        return {"calories": 0, "proteines": 0, "glucides": 0, "lipides": 0, "estimated": True, "missing": []}
+        # Le détail de la recette n'a pas pu être chargé : 0 kcal serait faux.
+        return {"calories": 0, "proteines": 0, "glucides": 0, "lipides": 0, "estimated": True, "missing": [], "limited": True}
 
-    # Une requête USDA par ingrédient, toutes lancées ensemble.
-    lookups = await asyncio.gather(
-        *[get_ingredient_nutrition_per_100g_async(client, item["ingredient"]) for item in ingredients]
-    )
+    # Une recherche par ingrédient, toutes lancées ensemble.
+    found = await asyncio.gather(*[lookups.get(item["ingredient"]) for item in ingredients])
 
     total = {"calories": 0.0, "proteines": 0.0, "glucides": 0.0, "lipides": 0.0}
     missing: list[str] = []
     any_estimated = False
 
-    for item, nutrition in zip(ingredients, lookups):
+    for item, (nutrition, _) in zip(ingredients, found):
         grams, portion_estimated = parse_quantity_grams(item["measure"], item["ingredient"])
         if portion_estimated:
             any_estimated = True
@@ -351,10 +419,13 @@ async def compute_recipe_nutrition_async(client: httpx.AsyncClient, meal: dict) 
         "lipides": round(total["lipides"]),
         "estimated": any_estimated or bool(missing),
         "missing": missing,
+        "limited": any(limited for _, limited in found),
     }
 
 
-async def compute_nutrition_for_recipes_async(meals: list[dict]) -> list[dict]:
+async def compute_nutrition_for_recipes_async(
+    meals: list[dict], user_id: int | None = None
+) -> list[dict]:
     """Calcule la nutrition réelle de plusieurs recettes en parallèle
     (une session httpx partagée, un gather par recette et un gather global).
     """
@@ -362,7 +433,8 @@ async def compute_nutrition_for_recipes_async(meals: list[dict]) -> list[dict]:
         return []
 
     async with httpx.AsyncClient() as client:
+        lookups = _IngredientLookups(client, user_id)
         results = await asyncio.gather(
-            *[compute_recipe_nutrition_async(client, meal) for meal in meals]
+            *[compute_recipe_nutrition_async(lookups, meal) for meal in meals]
         )
     return list(results)

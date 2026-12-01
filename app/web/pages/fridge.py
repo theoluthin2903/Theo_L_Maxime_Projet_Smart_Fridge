@@ -1,47 +1,55 @@
+import uuid
 from datetime import date, datetime, timedelta
 from html import escape
+from typing import Annotated
 
 from fastapi import APIRouter, Form, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from sqlalchemy.exc import IntegrityError
 
+from app.core.account_data import lock_account
+from app.core.external_limits import ExternalLimitError
+from app.core.session import current_user_id
 from app.db.database import SessionLocal
-from app.db.models import AdminLogDB, NutritionIntakeDB, RecipeLeftoverDB, UserDB
+from app.db.models import (
+    AdminLogDB, NutritionIntakeDB, ProcessedRequestDB, RecipeLeftoverDB, RecipeNutritionCacheDB, UserDB,
+)
+from app.models.fields import ConsumedPercent, FormId, RequestKey, parse_app_date
 
 from app.web.data import (
+    DayAlreadyChangedError,
+    MAX_PRODUCT_NAME_LENGTH,
     add_fridge_item,
     delete_fridge_item,
     advance_to_next_day,
     get_available_products,
     get_current_app_date,
-    get_fridge_search_query,
+    get_fridge_search_terms,
     get_themealdb_recipes,
     get_recipe_instructions_fr,
-    get_usda_foods,
+    is_valid_meal_id,
     load_fridge_items,
+    record_meal,
+    save_recipe_nutrition,
 )
 from app.web.nutrition_engine import compute_nutrition_for_recipes_async
 from app.web.layout import require_auth, render_page
 
 router = APIRouter()
 
-
-def get_user_id_from_cookie(request: Request):
-    token = request.cookies.get("access_token")
-    if not token:
-        return None
-    try:
-        from jose import jwt
-        from app.core.jwt import SECRET_KEY, ALGORITHM
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        return int(user_id) if user_id is not None else None
-    except Exception:
-        return None
+MAX_QUANTITY = 1000
+MAX_CATEGORY_LENGTH = 100
+MAX_NOTES_LENGTH = 500
+RECIPE_ERRORS = {
+    "nutrition": "Les valeurs nutritionnelles de cette recette ne sont pas disponibles. Rien n'a été enregistré.",
+    "busy": "Le repas n'a pas pu être enregistré. Réessayez dans un instant.",
+}
 
 
 @router.get("/fridge", response_class=HTMLResponse)
 def fridge_page(request: Request):
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     is_logged_in = user_id is not None
     items = load_fridge_items(user_id) if is_logged_in else []
     app_today = get_current_app_date(user_id) if is_logged_in else date.today()
@@ -294,30 +302,6 @@ def fridge_page(request: Request):
             </form>
         </div>
 
-        <script>
-            const productSelect = document.getElementById('name');
-            const categorySelect = document.getElementById('category');
-
-            if (productSelect && categorySelect) {{
-                const syncCategory = () => {{
-                    const selected = productSelect.options[productSelect.selectedIndex];
-                    const category = selected ? selected.getAttribute('data-category') : '';
-
-                    if (category) {{
-                        const matchingOption = Array.from(categorySelect.options).find(
-                            (option) => option.value === category
-                        );
-
-                        if (matchingOption) {{
-                            categorySelect.value = category;
-                        }}
-                    }}
-                }};
-
-                productSelect.addEventListener('change', syncCategory);
-            }}
-        </script>
-
         {leftovers_html}
 
         <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
@@ -341,9 +325,20 @@ def add_to_fridge(
     if redirect:
         return redirect
 
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
 
+    form_error = ""
     if not name.strip():
+        form_error = "Le nom du produit est obligatoire."
+    elif len(name.strip()) > MAX_PRODUCT_NAME_LENGTH:
+        form_error = f"Le nom du produit est limité à {MAX_PRODUCT_NAME_LENGTH} caractères."
+    elif not 1 <= quantity <= MAX_QUANTITY:
+        form_error = f"La quantité doit être comprise entre 1 et {MAX_QUANTITY}."
+    elif len(category) > MAX_CATEGORY_LENGTH or len(notes) > MAX_NOTES_LENGTH:
+        form_error = "La catégorie ou la note est trop longue."
+    elif expiration_date and not parse_app_date(expiration_date):
+        form_error = "La date d'expiration est invalide."
+    if form_error:
         items = load_fridge_items(user_id)
         items_html = "".join(
             f"<li class='rounded-xl border border-slate-200 bg-slate-50 p-4'><strong class='block text-slate-800'>{escape(str(item['name']))}</strong><div class='mt-1 text-sm text-slate-500'>{escape(str(item['quantity']))}</div></li>" for item in items
@@ -351,11 +346,13 @@ def add_to_fridge(
         body = f"""
             <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
                 <h1 class="mb-4 text-3xl font-bold text-slate-800">Mon frigo</h1>
-                <p class="mb-4 rounded-xl bg-red-100 px-4 py-3 font-semibold text-red-700">Le nom du produit est obligatoire.</p>
+                <p class="mb-4 rounded-xl bg-red-100 px-4 py-3 font-semibold text-red-700">{form_error}</p>
                 <ul class="space-y-3">{items_html}</ul>
             </div>
         """
-        return render_page("Mon frigo", "/fridge", body, request)
+        page = render_page("Mon frigo", "/fridge", body, request)
+        page.status_code = 400
+        return page
 
     if user_id is not None:
         user_id_int = int(user_id)
@@ -386,12 +383,12 @@ def add_to_fridge(
 
 
 @router.post("/fridge/delete", response_class=HTMLResponse)
-def delete_from_fridge(request: Request, item_id: int = Form(...)):
+def delete_from_fridge(request: Request, item_id: FormId):
     redirect = require_auth(request)
     if redirect:
         return redirect
 
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
 
     if user_id is not None:
         delete_fridge_item(item_id, int(user_id))
@@ -408,10 +405,13 @@ def next_day(request: Request):
     if redirect:
         return redirect
 
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     if user_id is not None:
         user_id_int = int(user_id)
-        result = advance_to_next_day(user_id_int)
+        try:
+            result = advance_to_next_day(user_id_int)
+        except (ExternalLimitError, DayAlreadyChangedError):
+            return RedirectResponse(url="/?busy=1", status_code=303)
         new_date_str = result["new_date"].isoformat()
         expired = result["expired_removed"]
 
@@ -442,7 +442,9 @@ async def recipes_page(request: Request):
     # Les GET sont volontairement accessibles aux visiteurs dans ce projet.
     # On contrôle donc explicitement la connexion ici : un visiteur ne doit
     # jamais réutiliser le contenu du frigo global du dernier utilisateur.
-    user_id = get_user_id_from_cookie(request)
+    # Les lectures en base et les appels bloquants passent par un thread, pour ne
+    # pas figer les autres requêtes pendant ce temps.
+    user_id = await run_in_threadpool(current_user_id, request)
     if user_id is None:
         body = """
         <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
@@ -454,13 +456,19 @@ async def recipes_page(request: Request):
             </div>
         </div>
         """
-        return render_page("Recettes", "/recipes", body, request)
+        return await run_in_threadpool(render_page, "Recettes", "/recipes", body, request)
 
     # Une seule requête Supabase suffit pour reconstruire le contexte du frigo.
     # Cela rend aussi l'accès direct /recipes fiable après connexion/refresh.
-    items = load_fridge_items(int(user_id))
-    ingredient = get_fridge_search_query(items)
-    recipe_data = get_themealdb_recipes(ingredient, limit=12) if ingredient else []
+    items = await run_in_threadpool(load_fridge_items, user_id)
+    terms = get_fridge_search_terms(items)
+    recipe_data = []
+    limit_reached = False
+    if terms:
+        try:
+            recipe_data = await run_in_threadpool(get_themealdb_recipes, terms, limit=12, user_id=user_id)
+        except ExternalLimitError:
+            limit_reached = True
 
     # Pipeline asynchrone (httpx + asyncio.gather) : calcule les calories et
     # macros réelles de chaque recette en interrogeant l'USDA pour tous ses
@@ -470,13 +478,15 @@ async def recipes_page(request: Request):
     if recipe_data:
         try:
             nutrition_results = await compute_nutrition_for_recipes_async(
-                [recipe.get("raw_meal") or {} for recipe in recipe_data]
+                [recipe.get("raw_meal") or {} for recipe in recipe_data], user_id=user_id
             )
         except Exception as exc:
             print(f"[Recettes] Calcul nutritionnel indisponible : {exc}")
             nutrition_results = [None] * len(recipe_data)
+        await run_in_threadpool(save_recipe_nutrition, recipe_data, nutrition_results)
         for recipe, nutrition in zip(recipe_data, nutrition_results):
-            recipe["nutrition"] = nutrition
+            # Total incomplet : on ne l'affiche pas et on ne propose pas de l'enregistrer.
+            recipe["nutrition"] = None if nutrition and nutrition["limited"] else nutrition
 
     def recipe_card(recipe):
         image = (
@@ -529,11 +539,7 @@ async def recipes_page(request: Request):
                     <p class="recipe-consume-form__title">🍽️ Combien avez-vous mangé ?</p>
                     <div class="recipe-consume-form__controls">
                         <input type="hidden" name="meal_id" value="{meal_id}">
-                        <input type="hidden" name="recipe_name" value="{escape(recipe['name'], quote=True)}">
-                        <input type="hidden" name="calories" value="{float(nutrition.get('calories', 0) or 0) if nutrition else 0}">
-                        <input type="hidden" name="proteines" value="{float(nutrition.get('proteines', 0) or 0) if nutrition else 0}">
-                        <input type="hidden" name="glucides" value="{float(nutrition.get('glucides', 0) or 0) if nutrition else 0}">
-                        <input type="hidden" name="lipides" value="{float(nutrition.get('lipides', 0) or 0) if nutrition else 0}">
+                        <input type="hidden" name="request_key" value="{uuid.uuid4().hex}">
                         <select name="consumed_percent" class="recipe-consume-form__select">
                             <option value="25">1/4 de la recette (25%)</option>
                             <option value="50">La moitié (50%)</option>
@@ -549,118 +555,111 @@ async def recipes_page(request: Request):
         </article>
         """
 
+    # Seuls nos propres messages sont affichés, jamais le texte de l'URL.
+    error_text = RECIPE_ERRORS.get(request.query_params.get("error", ""), "")
+    error_notice = (
+        f'<p class="mb-4 rounded-xl bg-red-100 px-4 py-3 font-semibold text-red-700">{error_text}</p>'
+        if error_text else ""
+    )
     cards = "".join(recipe_card(recipe) for recipe in recipe_data)
-    if not cards:
+    if limit_reached:
+        cards = "<div class='rounded-xl border border-amber-200 bg-amber-50 p-5 text-amber-800'>Trop de recherches de recettes en ce moment. Réessayez un peu plus tard.</div>"
+    elif not cards:
         cards = "<div class='rounded-xl border border-dashed border-slate-300 bg-slate-50 p-5 text-slate-500'>Ajoutez un produit au frigo pour obtenir des recettes correspondantes.</div>"
     body = f"""
         <div class="rounded-2xl border border-green-100 bg-white p-6 shadow-sm">
             <h1 class="mb-5 text-3xl font-bold text-slate-800">Recettes</h1>
+            {error_notice}
             <div class="recipe-grid">{cards}</div>
         </div>
-        <script>
-        document.querySelectorAll('.recipe-preparation').forEach((details) => {{
-            details.addEventListener('toggle', async () => {{
-                if (!details.open || details.dataset.loaded === '1' || details.dataset.loading === '1') return;
-                const content = details.querySelector('.recipe-preparation__content');
-                const mealId = details.dataset.mealId;
-                details.dataset.loading = '1';
-                content.textContent = 'Traduction de la préparation en cours…';
-                try {{
-                    const response = await fetch(`/recipes/${{encodeURIComponent(mealId)}}/instructions`);
-                    if (!response.ok) throw new Error('Erreur HTTP ' + response.status);
-                    const data = await response.json();
-                    content.textContent = data.instructions || 'Préparation non disponible.';
-                    details.dataset.loaded = '1';
-                }} catch (error) {{
-                    content.textContent = 'Impossible de charger la préparation pour le moment. Réessayez.';
-                    console.error(error);
-                }} finally {{
-                    details.dataset.loading = '0';
-                }}
-            }});
-        }});
-        </script>
     """
-    return render_page("Recettes", "/recipes", body, request)
+    return await run_in_threadpool(render_page, "Recettes", "/recipes", body, request)
 
 
 @router.post("/recipes/consume")
 def consume_recipe(
     request: Request,
-    meal_id: str = Form(...),
-    recipe_name: str = Form(...),
-    consumed_percent: float = Form(...),
-    calories: float = Form(0),
-    proteines: float = Form(0),
-    glucides: float = Form(0),
-    lipides: float = Form(0),
+    meal_id: Annotated[str, Form(max_length=20)],
+    consumed_percent: ConsumedPercent,
+    request_key: RequestKey,
 ):
-    redirect = require_auth(request)
-    if redirect:
-        return redirect
-    user_id = get_user_id_from_cookie(request)
+    user_id = current_user_id(request)
     if user_id is None:
         return RedirectResponse(url="/login", status_code=303)
 
-    percent = max(0.0, min(float(consumed_percent), 100.0))
-    factor = percent / 100.0
-    remaining = 100.0 - percent
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    now = datetime.now()
     with SessionLocal() as db:
-        db.add(NutritionIntakeDB(
-            user_id=int(user_id), meal_id=str(meal_id), recipe_name=recipe_name.strip(),
-            consumed_percent=percent, calories=calories * factor, proteines=proteines * factor,
-            glucides=glucides * factor, lipides=lipides * factor, consumed_at=now,
+        # Le nom et les valeurs viennent du serveur, jamais du formulaire.
+        recipe = db.get(RecipeNutritionCacheDB, meal_id) if is_valid_meal_id(meal_id) else None
+        if recipe is None:
+            return RedirectResponse(url="/recipes?error=nutrition", status_code=303)
+
+        db.add(ProcessedRequestDB(
+            user_id=user_id, request_key=request_key, created_at=now.strftime("%Y-%m-%d %H:%M:%S"),
         ))
-        leftover = db.query(RecipeLeftoverDB).filter(
-            RecipeLeftoverDB.user_id == int(user_id), RecipeLeftoverDB.meal_id == str(meal_id)
-        ).first()
-        if remaining > 0:
-            values = dict(
-                recipe_name=recipe_name.strip(), remaining_percent=remaining,
-                calories_remaining=calories * remaining / 100.0,
-                proteines_remaining=proteines * remaining / 100.0,
-                glucides_remaining=glucides * remaining / 100.0,
-                lipides_remaining=lipides * remaining / 100.0, updated_at=now,
-            )
-            if leftover:
-                for key, value in values.items(): setattr(leftover, key, value)
-            else:
-                db.add(RecipeLeftoverDB(user_id=int(user_id), meal_id=str(meal_id), created_at=now, **values))
-        elif leftover:
-            db.delete(leftover)
-        db.commit()
+        try:
+            db.flush()
+        except IntegrityError:
+            # Même formulaire envoyé deux fois : le repas est déjà enregistré.
+            db.rollback()
+            return RedirectResponse(url="/nutrition?added=1", status_code=303)
+
+        db.query(ProcessedRequestDB).filter(
+            ProcessedRequestDB.user_id == user_id,
+            ProcessedRequestDB.created_at < (now - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),
+        ).delete(synchronize_session=False)
+        try:
+            record_meal(db, user_id, recipe, consumed_percent)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            return RedirectResponse(url="/recipes?error=busy", status_code=303)
     return RedirectResponse(url="/nutrition?added=1", status_code=303)
 
 
 @router.post("/recipes/leftover/consume")
-def consume_recipe_leftover(request: Request, leftover_id: int = Form(...)):
-    redirect = require_auth(request)
-    if redirect:
-        return redirect
-    user_id = get_user_id_from_cookie(request)
+def consume_recipe_leftover(request: Request, leftover_id: FormId):
+    user_id = current_user_id(request)
     if user_id is None:
         return RedirectResponse(url="/login", status_code=303)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
     with SessionLocal() as db:
-        leftover = db.query(RecipeLeftoverDB).filter(
-            RecipeLeftoverDB.id == int(leftover_id), RecipeLeftoverDB.user_id == int(user_id)
-        ).first()
+        lock_account(db, user_id)
+        query = db.query(RecipeLeftoverDB).filter(
+            RecipeLeftoverDB.id == leftover_id, RecipeLeftoverDB.user_id == user_id
+        )
+        # PostgreSQL verrouille la ligne. SQLite ignore ce verrou : c'est le nombre
+        # de lignes supprimées qui garantit qu'un reste n'est mangé qu'une fois.
+        leftover = query.with_for_update().first()
         if leftover:
-            db.add(NutritionIntakeDB(
-                user_id=int(user_id), meal_id=leftover.meal_id, recipe_name=leftover.recipe_name,
+            intake = NutritionIntakeDB(
+                user_id=user_id, meal_id=leftover.meal_id, recipe_name=leftover.recipe_name,
                 consumed_percent=leftover.remaining_percent, calories=leftover.calories_remaining,
                 proteines=leftover.proteines_remaining, glucides=leftover.glucides_remaining,
-                lipides=leftover.lipides_remaining, consumed_at=now,
-            ))
-            db.delete(leftover)
-            db.commit()
+                lipides=leftover.lipides_remaining,
+                consumed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            if query.delete(synchronize_session=False) == 1:
+                db.add(intake)
+                db.commit()
     return RedirectResponse(url="/nutrition?added=1", status_code=303)
 
 
 @router.get("/recipes/{meal_id}/instructions", response_class=JSONResponse)
 def recipe_instructions(request: Request, meal_id: str):
-    redirect = require_auth(request)
-    if redirect:
+    # require_auth laisse passer les GET : la connexion est vérifiée ici, car cette
+    # route peut appeler des services externes et écrire en base.
+    user_id = current_user_id(request)
+    if user_id is None:
         return JSONResponse({"detail": "Authentification requise"}, status_code=401)
-    return JSONResponse({"instructions": get_recipe_instructions_fr(meal_id)})
+    if not is_valid_meal_id(meal_id):
+        return JSONResponse({"detail": "Recette introuvable"}, status_code=404)
+    try:
+        instructions = get_recipe_instructions_fr(meal_id, user_id)
+    except ExternalLimitError:
+        return JSONResponse(
+            {"detail": "Trop de demandes. Réessayez un peu plus tard."},
+            status_code=429,
+            headers={"Retry-After": "60"},
+        )
+    return JSONResponse({"instructions": instructions})

@@ -1,24 +1,15 @@
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
-from jose import jwt, JWTError
-from app.core.jwt import SECRET_KEY, ALGORITHM
+from app.core.session import get_user_from_token, has_weak_password
 from app.db.database import get_db
-from app.db.models import UserDB
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 def get_current_user(token: str = Depends(oauth2_scheme), db=Depends(get_db)):
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        if user_id is None:
-            raise HTTPException(status_code=401, detail="Token invalide")
-        user_id = int(user_id)
-    except (JWTError, ValueError, TypeError):
-        raise HTTPException(status_code=401, detail="Token invalide")
-
-    user = db.query(UserDB).filter(UserDB.id == user_id).first()
+    user = get_user_from_token(db, token)
     if not user:
-        raise HTTPException(status_code=401, detail="Utilisateur introuvable")
+        raise HTTPException(status_code=401, detail="Session invalide ou expirée")
+    if has_weak_password(user):
+        raise HTTPException(status_code=403, detail="Mot de passe à changer sur la page /password")
 
     return user

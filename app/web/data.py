@@ -1,45 +1,78 @@
 import json
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 
 import requests
 from dotenv import load_dotenv
-try:
-    from deep_translator import MyMemoryTranslator
-except ImportError:
-    MyMemoryTranslator = None
-
 from pydantic import BaseModel
 from sqlalchemy import asc
+from sqlalchemy.exc import IntegrityError
 
+from app.core import external_limits
+from app.core.account_data import lock_account
+from app.core.external_limits import ExternalLimitError, TTLCache
 from app.db.database import SessionLocal
 from app.db.models import (
     AppDateDB, DailyLogDB, FridgeItemDB, NutritionIntakeDB, RecipeLeftoverDB,
-    RecipeTranslationDB, UserDB,
+    RecipeNutritionCacheDB, RecipeTranslationDB, UserDB,
 )
 from app.core.metabolism import compute_bmr_tdee
+from app.models.profile import is_complete_profile
 
 load_dotenv()
 
 USDA_API_KEY = os.getenv("USDA_API_KEY")
 
 # Cache court pour éviter de rappeler TheMealDB à chaque navigation Frigo ↔ Recettes.
-_RECIPE_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_RECIPE_CACHE = TTLCache(max_entries=200)
 _RECIPE_CACHE_TTL = 1800  # 30 minutes
+_FOOD_CACHE = TTLCache(max_entries=500)
+_FOOD_CACHE_TTL = 24 * 3600
+_FAILURE_TTL = 60  # après une panne, on réessaie au bout d'une minute
+
+# Bornes des recherches externes.
+MAX_PRODUCT_NAME_LENGTH = 100
+MAX_RECIPE_TERMS = 20
+MAX_NEXT_DAY_LOOKUPS = 50
+NEXT_DAY_LOOKUP_SECONDS = 20
+TRANSLATION_TIMEOUT = 8   # par partie de texte
+TRANSLATION_SECONDS = 25  # aucune nouvelle partie après ce délai
+_MEAL_ID_RE = re.compile(r"[0-9]{1,10}")
+
+
+def is_valid_meal_id(meal_id: str) -> bool:
+    """Les ids TheMealDB sont de courts nombres. Toute autre valeur est refusée."""
+    return bool(_MEAL_ID_RE.fullmatch(meal_id))
+
 
 # Catalogue du formulaire Frigo : TheMealDB change très peu, on le garde 1 h.
 _PRODUCT_CACHE: tuple[float, list[dict]] | None = None
 _PRODUCT_CACHE_TTL = 3600
 
-def _translate_instructions_fr(text: str) -> str:
+def _translate_chunk(text: str) -> str:
+    """Appel direct à MyMemory : la bibliothèque utilisée avant n'avait pas de délai
+    maximal et pouvait renvoyer un message de quota dépassé comme traduction."""
+    response = requests.get(
+        "https://api.mymemory.translated.net/get",
+        params={"q": text, "langpair": "en-GB|fr-FR"},
+        timeout=TRANSLATION_TIMEOUT,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    translated = ((payload.get("responseData") or {}).get("translatedText") or "").strip()
+    if str(payload.get("responseStatus")) != "200" or not translated or translated.startswith("MYMEMORY WARNING"):
+        raise ValueError("traduction refusée ou vide")
+    return translated
+
+
+def _translate_instructions_fr(text: str, user_id: int | None = None) -> str:
     """Traduit une préparation avec MyMemory. La persistance est gérée dans Supabase."""
     clean_text = (text or "").strip()
     if not clean_text:
         return "Préparation non disponible."
-    if MyMemoryTranslator is None:
-        return clean_text
 
     chunks: list[str] = []
     remaining = clean_text
@@ -56,22 +89,25 @@ def _translate_instructions_fr(text: str) -> str:
         remaining = remaining[cut:].strip()
 
     try:
-        translator = MyMemoryTranslator(source="en-GB", target="fr-FR")
-        translated_parts = [
-            (translator.translate(chunk) or chunk).strip()
-            for chunk in chunks
-        ]
-        translated = "\n\n".join(translated_parts).strip()
-        return translated or clean_text
+        # Tout est réservé d'un coup : inutile de commencer une traduction
+        # qu'on ne pourrait pas finir. Sinon, le texte d'origine est renvoyé.
+        external_limits.spend("mymemory", user_id, count=len(chunks))
+        deadline = time.monotonic() + TRANSLATION_SECONDS
+        translated_parts = []
+        for chunk in chunks:
+            if time.monotonic() > deadline:
+                raise TimeoutError("traduction trop longue")
+            translated_parts.append(_translate_chunk(chunk))
+        return "\n\n".join(translated_parts)
     except Exception as exc:
-        print(f"[Traduction recettes] Échec MyMemory : {exc}")
+        print(f"[Traduction recettes] Échec MyMemory : {type(exc).__name__}")
         return clean_text
 
 
-def get_recipe_instructions_fr(meal_id: str) -> str:
+def get_recipe_instructions_fr(meal_id: str, user_id: int | None = None) -> str:
     """Retourne la traduction Supabase existante ou la crée une seule fois."""
-    meal_id = str(meal_id).strip()
-    if not meal_id:
+    meal_id = str(meal_id)
+    if not is_valid_meal_id(meal_id):
         return "Préparation non disponible."
 
     with SessionLocal() as db:
@@ -86,16 +122,26 @@ def get_recipe_instructions_fr(meal_id: str) -> str:
         if saved and saved.translated_text:
             return saved.translated_text
 
+    with external_limits.slot("instructions"):
+        return _fetch_recipe_instructions_fr(meal_id, user_id)
+
+
+def _fetch_recipe_instructions_fr(meal_id: str, user_id: int | None) -> str:
     detail = fetch_json(
         "https://www.themealdb.com/api/json/v1/1/lookup.php",
         params={"i": meal_id},
+        timeout=8,
+        service="mealdb",
+        user_id=user_id,
     )
-    meal = (detail.get("meals") or [{}])[0]
+    meals = detail.get("meals")
+    # Pour un id inconnu, TheMealDB peut renvoyer autre chose qu'une liste.
+    meal = meals[0] if isinstance(meals, list) and meals else {}
     original = (meal.get("strInstructions") or "").strip()
     if not original:
         return "Préparation non disponible."
 
-    translated = _translate_instructions_fr(original)
+    translated = _translate_instructions_fr(original, user_id)
 
     # Ne mémorise pas un échec de traduction : un prochain essai pourra retenter.
     if not translated or translated.casefold() == original.casefold():
@@ -125,7 +171,10 @@ def get_recipe_instructions_fr(meal_id: str) -> str:
             created_at=now,
             updated_at=now,
         ))
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # une autre requête vient d'enregistrer la même traduction
 
     return translated
 
@@ -203,20 +252,93 @@ def delete_fridge_item(item_id: int, user_id: int | None = None):
     return True
 
 
+class DayAlreadyChangedError(Exception):
+    """Une autre requête a déjà fait passer cette journée."""
+
+
+def _get_app_date_text(user_id: int) -> str:
+    """Date enregistrée telle quelle, créée au premier appel."""
+    today = date.today().isoformat()
+    with SessionLocal() as db:
+        query = db.query(AppDateDB).filter(AppDateDB.user_id == int(user_id))
+        row = query.first()
+        if row is None:
+            db.add(AppDateDB(user_id=int(user_id), current_date=today))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()  # une autre requête vient de la créer
+            row = query.first()
+        return row.current_date if row else today
+
+
+def _parse_app_date_text(value: str) -> date:
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return date.today()
+
+
 def get_current_app_date(user_id: int) -> date:
     """Renvoie la date 'actuelle' simulée de l'application pour cet utilisateur
     (initialisée à la vraie date du jour lors du premier appel)."""
+    return _parse_app_date_text(_get_app_date_text(user_id))
+
+
+def save_recipe_nutrition(recipes: list[dict], nutrition_results: list) -> None:
+    """Garde en base les valeurs calculées par le serveur. Ce sont elles qui sont
+    utilisées quand une recette est mangée, jamais des valeurs reçues du navigateur."""
+    now = datetime.now().isoformat(timespec="seconds")
     with SessionLocal() as db:
-        row = db.query(AppDateDB).filter(AppDateDB.user_id == int(user_id)).first()
-        if row is None:
-            row = AppDateDB(user_id=int(user_id), current_date=date.today().isoformat())
-            db.add(row)
-            db.commit()
-            db.refresh(row)
+        for recipe, nutrition in zip(recipes, nutrition_results):
+            # « limited » : total incomplet, qui remplacerait de bonnes valeurs.
+            if not nutrition or nutrition["limited"] or not recipe.get("meal_id"):
+                continue
+            db.merge(RecipeNutritionCacheDB(
+                meal_id=str(recipe["meal_id"]),
+                recipe_name=recipe.get("name") or "Recette",
+                calories=float(nutrition.get("calories", 0) or 0),
+                proteines=float(nutrition.get("proteines", 0) or 0),
+                glucides=float(nutrition.get("glucides", 0) or 0),
+                lipides=float(nutrition.get("lipides", 0) or 0),
+                estimated=1 if nutrition.get("estimated") else 0,
+                updated_at=now,
+            ))
         try:
-            return date.fromisoformat(row.current_date)
-        except ValueError:
-            return date.today()
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # une autre requête vient d'enregistrer les mêmes recettes
+
+
+def record_meal(db, user_id: int, recipe: RecipeNutritionCacheDB, percent: float) -> None:
+    """Ajoute l'apport et met à jour le reste, sans valider la transaction."""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    eaten, left = percent / 100.0, (100.0 - percent) / 100.0
+    calories, proteines, glucides, lipides = (
+        float(value or 0) for value in (recipe.calories, recipe.proteines, recipe.glucides, recipe.lipides)
+    )
+    db.add(NutritionIntakeDB(
+        user_id=user_id, meal_id=recipe.meal_id, recipe_name=recipe.recipe_name,
+        consumed_percent=percent, calories=calories * eaten, proteines=proteines * eaten,
+        glucides=glucides * eaten, lipides=lipides * eaten, consumed_at=now,
+    ))
+    leftover = db.query(RecipeLeftoverDB).filter(
+        RecipeLeftoverDB.user_id == user_id, RecipeLeftoverDB.meal_id == recipe.meal_id
+    ).first()
+    if left <= 0:
+        if leftover:
+            db.delete(leftover)
+        return
+    if leftover is None:
+        leftover = RecipeLeftoverDB(user_id=user_id, meal_id=recipe.meal_id, created_at=now)
+        db.add(leftover)
+    leftover.recipe_name = recipe.recipe_name
+    leftover.remaining_percent = 100.0 - percent
+    leftover.calories_remaining = calories * left
+    leftover.proteines_remaining = proteines * left
+    leftover.glucides_remaining = glucides * left
+    leftover.lipides_remaining = lipides * left
+    leftover.updated_at = now
 
 
 def clear_fridge_items(user_id: int):
@@ -225,6 +347,36 @@ def clear_fridge_items(user_id: int):
         db.query(FridgeItemDB).filter(FridgeItemDB.user_id == int(user_id)).delete()
         db.commit()
     return True
+
+
+def _fridge_nutrition_totals(items: list[dict], user_id: int) -> tuple[float, float, float, float]:
+    """Calories, protéines, glucides et lipides du frigo.
+
+    Chaque nom n'est cherché qu'une fois. Le nombre de recherches et leur durée
+    totale sont bornés : les produits au-delà ne sont pas comptés dans le total."""
+    foods: dict[str, dict] = {}
+    deadline = time.monotonic() + NEXT_DAY_LOOKUP_SECONDS
+    calories = proteines = glucides = lipides = 0.0
+    for item in items:
+        name = (item.get("name") or "").strip()
+        quantity = int(item.get("quantity") or 1)
+        if not name:
+            continue
+
+        key = normalize_name(name)
+        if key not in foods:
+            if len(foods) >= MAX_NEXT_DAY_LOOKUPS or time.monotonic() > deadline:
+                continue
+            foods[key] = get_food_nutrition(name, user_id)
+        food = foods[key]
+        portion_grams = float(food.get("portion_grams", 100) or 100)
+        factor = (portion_grams * quantity) / 100.0
+
+        calories += float(food.get("calories", 0) or 0) * factor
+        proteines += float(food.get("proteines", 0) or 0) * factor
+        glucides += float(food.get("glucides", 0) or 0) * factor
+        lipides += float(food.get("lipides", 0) or 0) * factor
+    return calories, proteines, glucides, lipides
 
 
 def advance_to_next_day(user_id: int):
@@ -241,27 +393,31 @@ def advance_to_next_day(user_id: int):
     et la date de la journée qui vient d'être enregistrée.
     """
     user_id = int(user_id)
-    current_date = get_current_app_date(user_id)
+    stored_date = _get_app_date_text(user_id)
+    current_date = _parse_app_date_text(stored_date)
     items = load_fridge_items(user_id)
 
-    total_calories = total_proteines = total_glucides = total_lipides = 0.0
-    for item in items:
-        name = (item.get("name") or "").strip()
-        quantity = int(item.get("quantity") or 1)
-        if not name:
-            continue
+    # S'il n'y a plus de place, l'erreur est levée avant d'enregistrer la journée.
+    with external_limits.slot("next_day"):
+        total_calories, total_proteines, total_glucides, total_lipides = (
+            _fridge_nutrition_totals(items, user_id)
+        )
 
-        food = get_food_nutrition(name)
-        portion_grams = float(food.get("portion_grams", 100) or 100)
-        factor = (portion_grams * quantity) / 100.0
-
-        total_calories += float(food.get("calories", 0) or 0) * factor
-        total_proteines += float(food.get("proteines", 0) or 0) * factor
-        total_glucides += float(food.get("glucides", 0) or 0) * factor
-        total_lipides += float(food.get("lipides", 0) or 0) * factor
-
+    new_date = current_date + timedelta(days=1)
+    expired_count = 0
+    # Une seule transaction : la date, le journal et le frigo changent ensemble.
     with SessionLocal() as db:
-        log = DailyLogDB(
+        lock_account(db, user_id)
+        # Ne réussit que si la date n'a pas changé depuis sa lecture. Parmi des
+        # demandes simultanées, une seule peut donc faire passer cette journée.
+        changed = db.query(AppDateDB).filter(
+            AppDateDB.user_id == user_id, AppDateDB.current_date == stored_date
+        ).update({AppDateDB.current_date: new_date.isoformat()}, synchronize_session=False)
+        if changed != 1:
+            db.rollback()
+            raise DayAlreadyChangedError
+
+        db.add(DailyLogDB(
             user_id=user_id,
             log_date=current_date.isoformat(),
             fridge_snapshot=json.dumps(items, ensure_ascii=False),
@@ -270,35 +426,15 @@ def advance_to_next_day(user_id: int):
             total_glucides=round(total_glucides),
             total_lipides=round(total_lipides),
             created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        )
-        db.add(log)
-        db.commit()
-
-    new_date = current_date + timedelta(days=1)
-
-    expired_count = 0
-    with SessionLocal() as db:
-        fridge_rows = db.query(FridgeItemDB).filter(FridgeItemDB.user_id == user_id).all()
-        for row in fridge_rows:
-            expiration = (row.expiration_date or "").strip()
-            if not expiration:
-                continue
+        ))
+        for row in db.query(FridgeItemDB).filter(FridgeItemDB.user_id == user_id).all():
             try:
-                expiration_date = date.fromisoformat(expiration)
+                expiration_date = date.fromisoformat((row.expiration_date or "").strip())
             except ValueError:
                 continue
             if expiration_date < new_date:
                 db.delete(row)
                 expired_count += 1
-        db.commit()
-
-    with SessionLocal() as db:
-        date_row = db.query(AppDateDB).filter(AppDateDB.user_id == user_id).first()
-        if date_row is None:
-            date_row = AppDateDB(user_id=user_id, current_date=new_date.isoformat())
-            db.add(date_row)
-        else:
-            date_row.current_date = new_date.isoformat()
         db.commit()
 
     return {
@@ -347,21 +483,37 @@ def flatten_meal_ingredients(meal: dict) -> list[IngredientQuantity]:
     return ingredients
 
 
-def get_fridge_ingredient_names(items: list[dict]) -> list[str]:
-    names = []
+def get_fridge_search_terms(items: list[dict]) -> list[str]:
+    """Noms des produits à chercher : sans doublon, sans nom trop long et en nombre limité.
+
+    S'il y en a trop, ceux qui expirent le plus tôt sont prioritaires. Un nom n'est
+    jamais découpé : un produit ne déclenche donc qu'une seule recherche."""
+    expirations: dict[str, str] = {}
+    names: dict[str, str] = {}
     for item in items:
         name = (item.get("name") or "").strip()
-        if name and name not in names:
-            names.append(name)
-    return names
+        key = normalize_name(name)
+        if not key or len(name) > MAX_PRODUCT_NAME_LENGTH:
+            continue
+        # Les dates AAAA-MM-JJ se trient comme du texte ; « 9999 » = sans date.
+        expiration = (item.get("expiration_date") or "").strip() or "9999"
+        names.setdefault(key, name)
+        expirations[key] = min(expiration, expirations.get(key, expiration))
+
+    kept = set(sorted(names, key=expirations.__getitem__)[:MAX_RECIPE_TERMS])
+    return [name for key, name in names.items() if key in kept]
 
 
-def get_fridge_search_query(items: list[dict]) -> str:
-    names = get_fridge_ingredient_names(items)
-    return ", ".join(names) if names else ""
-
-
-def fetch_json(url: str, params: dict | None = None, timeout: int = 15):
+def fetch_json(
+    url: str,
+    params: dict | None = None,
+    timeout: int = 15,
+    *,
+    service: str,
+    user_id: int | None = None,
+):
+    """Appel externe compté dans les plafonds (voir app/core/external_limits.py)."""
+    external_limits.spend(service, user_id)
     response = requests.get(url, params=params, timeout=timeout)
     response.raise_for_status()
     return response.json()
@@ -551,67 +703,75 @@ def _estimate_recipe_time(recipe: dict):
     return "45 min"
 
 
-def get_usda_foods(query: str, limit: int = None):
-    if not query:
+def get_usda_foods(query: str, limit: int = None, user_id: int | None = None):
+    """Aliments USDA pour un seul terme : la recherche n'est pas découpée sur les virgules."""
+    term = (query or "").strip()
+    if not term or len(term) > MAX_PRODUCT_NAME_LENGTH or not USDA_API_KEY:
         return []
 
-    normalized_terms = [term.strip() for term in query.replace(";", ",").split(",") if term.strip()]
-    if not normalized_terms:
-        return []
+    cache_key = (normalize_name(term), limit)
+    cached = _FOOD_CACHE.get(cache_key)
+    if cached is None:
+        try:
+            cached = _search_usda_foods(term, limit, user_id)
+        except Exception as exc:
+            # Pas de mise en cache : une panne ou un plafond est temporaire.
+            # Le message d'erreur n'est pas affiché : il peut contenir la clé d'API.
+            print(f"[USDA] Recherche indisponible : {type(exc).__name__}")
+            return []
+        _FOOD_CACHE.set(cache_key, cached, _FOOD_CACHE_TTL)
+    # Des copies : l'appelant ajoute des champs aux résultats.
+    return [dict(food) for food in cached]
 
-    if not USDA_API_KEY:
-        return []
 
+def _search_usda_foods(term: str, limit: int | None, user_id: int | None) -> list[dict]:
+    data = fetch_json(
+        "https://api.nal.usda.gov/fdc/v1/foods/search",
+        params={
+            "query": term,
+            "dataType": ["SR Legacy", "Foundation"],
+            "pageSize": 200 if limit is None else max(5, limit),
+            "api_key": USDA_API_KEY,
+        },
+        timeout=5,
+        service="usda",
+        user_id=user_id,
+    )
     foods = []
     seen = set()
-
-    for term in normalized_terms:
-        try:
-            data = fetch_json(
-                "https://api.nal.usda.gov/fdc/v1/foods/search",
-                params={
-                    "query": term,
-                    "dataType": ["SR Legacy", "Foundation"],
-                    "pageSize": 200 if limit is None else max(5, limit),
-                    "api_key": USDA_API_KEY,
-                },
-            )
-        except Exception:
+    for item in (data.get("foods") or []):
+        product_name = item.get("description", "Produit")
+        unique_key = normalize_name(product_name)
+        if not unique_key or unique_key in seen:
             continue
 
-        for item in (data.get("foods") or []):
-            product_name = item.get("description", "Produit")
-            unique_key = normalize_name(product_name)
-            if not unique_key or unique_key in seen:
-                continue
+        nutrients = item.get("foodNutrients", [])
+        candidate = {
+            "name": product_name,
+            "category": _normalize_category(item.get("foodCategory", "Autre")),
+            "calories": _extract_usda_energy_kcal(nutrients),
+            "energie": _extract_usda_energy_kcal(nutrients),
 
-            nutrients = item.get("foodNutrients", [])
-            candidate = {
-                "name": product_name,
-                "category": _normalize_category(item.get("foodCategory", "Autre")),
-                "calories": _extract_usda_energy_kcal(nutrients),
-                "energie": _extract_usda_energy_kcal(nutrients),
-
-                "proteines": _extract_usda_nutrient_value(
-                    nutrients,
-                    ["protein", "proteins"],    
-                    [1003],
-                ),
-                "glucides": _extract_usda_nutrient_value(
-                    nutrients,
-                    ["carbohydrate, by difference", "carbohydrate", "carbohydrates", "total carbohydrate"],
-                    [1005],
-                ),
-                "lipides": _extract_usda_nutrient_value(
-                    nutrients,
-                    ["total lipid (fat)", "fat", "lipids", "total fat"],
-                    [1004],
-                ),
-            }
-            foods.append(candidate)
-            seen.add(unique_key)
-            if limit is not None and len(foods) >= limit:
-                return foods
+            "proteines": _extract_usda_nutrient_value(
+                nutrients,
+                ["protein", "proteins"],    
+                [1003],
+            ),
+            "glucides": _extract_usda_nutrient_value(
+                nutrients,
+                ["carbohydrate, by difference", "carbohydrate", "carbohydrates", "total carbohydrate"],
+                [1005],
+            ),
+            "lipides": _extract_usda_nutrient_value(
+                nutrients,
+                ["total lipid (fat)", "fat", "lipids", "total fat"],
+                [1004],
+            ),
+        }
+        foods.append(candidate)
+        seen.add(unique_key)
+        if limit is not None and len(foods) >= limit:
+            return foods
 
     return foods
 
@@ -637,6 +797,7 @@ def get_available_products(query: str = "", limit: int = None):
                 "https://www.themealdb.com/api/json/v1/1/list.php",
                 params={"i": "list"},
                 timeout=5,
+                service="catalogue",
             )
             for ingredient in (meal_db.get("meals") or []):
                 name = (ingredient.get("strIngredient") or "").strip()
@@ -649,6 +810,9 @@ def get_available_products(query: str = "", limit: int = None):
                     })
         except Exception as exc:
             print(f"[Frigo] Catalogue TheMealDB indisponible : {exc}")
+            # On garde l'ancien catalogue et on réessaie dans une minute.
+            products = [dict(product) for product in _PRODUCT_CACHE[1]] if _PRODUCT_CACHE else []
+            now -= _PRODUCT_CACHE_TTL - _FAILURE_TTL
 
         products.sort(key=lambda item: item["name"].casefold())
         _PRODUCT_CACHE = (now, [dict(product) for product in products])
@@ -764,7 +928,7 @@ def _estimate_product_portion_grams(name: str, category: str = "Autre") -> float
     return float(_PRODUCT_CATEGORY_DEFAULT_GRAMS.get(category, 100))
 
 
-def get_food_nutrition(query: str):
+def get_food_nutrition(query: str, user_id: int | None = None):
     if not query:
         return {
             "name": "",
@@ -777,7 +941,7 @@ def get_food_nutrition(query: str):
             "estimated_portion": True,
         }
 
-    foods = get_usda_foods(query, limit=1)
+    foods = get_usda_foods(query, limit=1, user_id=user_id)
     if foods:
         food = foods[0]
         category = food.get("category") or "Autre"
@@ -867,34 +1031,38 @@ def _recipe_description_fr(recipe: dict) -> str:
     return text + "."
 
 
-def get_themealdb_recipes(ingredient: str, limit: int | None = None):
-    """Retourne rapidement les recettes TheMealDB correspondant au frigo.
+def get_themealdb_recipes(
+    ingredients: list[str], limit: int | None = None, user_id: int | None = None
+):
+    """Recettes TheMealDB correspondant à une liste d'ingrédients.
 
-    Les résultats sont gardés 10 minutes en mémoire et les détails des recettes
-    sont récupérés en parallèle. Cela évite 10 à 20 appels HTTP séquentiels à
-    chaque aller-retour entre les pages Frigo et Recettes.
-    """
-    if not ingredient:
-        return []
-
-    cache_key = f"{ingredient.strip().casefold()}|{limit or 'all'}"
-    cached = _RECIPE_CACHE.get(cache_key)
-    now = time.monotonic()
-    if cached and now - cached[0] < _RECIPE_CACHE_TTL:
-        # Une copie évite qu'une page modifie accidentellement le cache.
-        return [dict(recipe) for recipe in cached[1]]
-
-    terms = []
-    normalized_terms = set()
-    for term in ingredient.replace(";", ",").split(","):
-        term = term.strip()
-        normalized = normalize_name(term)
-        if term and normalized and normalized not in normalized_terms:
-            terms.append(term)
-            normalized_terms.add(normalized)
+    Les résultats restent 30 minutes en mémoire. Lève ExternalLimitError si un
+    plafond est atteint sans aucun résultat, ou si trop de recherches sont en cours."""
+    terms = get_fridge_search_terms([{"name": name} for name in ingredients])
     if not terms:
         return []
 
+    cache_key = (tuple(normalize_name(term) for term in terms), limit)
+    recipes = _RECIPE_CACHE.get(cache_key)
+    if recipes is None:
+        errors: list[Exception] = []
+        with external_limits.slot("recipes"):
+            recipes = _search_themealdb_recipes(terms, limit, user_id, errors)
+        if any(isinstance(error, ExternalLimitError) for error in errors):
+            # Pas de mise en cache : le plafond d'un utilisateur ne doit pas
+            # priver les autres de résultats.
+            if not recipes:
+                raise ExternalLimitError("Plafond d'appels atteint : mealdb")
+        else:
+            _RECIPE_CACHE.set(cache_key, recipes, _FAILURE_TTL if errors else _RECIPE_CACHE_TTL)
+    # Une copie évite qu'une page modifie accidentellement le cache.
+    return [dict(recipe) for recipe in recipes]
+
+
+def _search_themealdb_recipes(
+    terms: list[str], limit: int | None, user_id: int | None, errors: list[Exception]
+) -> list[dict]:
+    """Cherche les recettes et ajoute à errors les erreurs rencontrées."""
     per_term: dict[str, list[dict]] = {}
     matched_by_meal: dict[str, list[str]] = {}
     meal_info: dict[str, dict] = {}
@@ -906,9 +1074,12 @@ def get_themealdb_recipes(ingredient: str, limit: int | None = None):
                 "https://www.themealdb.com/api/json/v1/1/filter.php",
                 params={"i": term.replace(" ", "_")},
                 timeout=8,
+                service="mealdb",
+                user_id=user_id,
             )
             return term, [m for m in (filtered.get("meals") or []) if m.get("idMeal")]
-        except Exception:
+        except Exception as exc:
+            errors.append(exc)
             return term, []
 
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(terms)))) as executor:
@@ -942,9 +1113,12 @@ def get_themealdb_recipes(ingredient: str, limit: int | None = None):
                 "https://www.themealdb.com/api/json/v1/1/lookup.php",
                 params={"i": meal_id},
                 timeout=8,
+                service="mealdb",
+                user_id=user_id,
             )
             return meal_id, (detail.get("meals") or [{}])[0]
-        except Exception:
+        except Exception as exc:
+            errors.append(exc)
             return meal_id, {}
 
     details_by_id: dict[str, dict] = {}
@@ -982,7 +1156,6 @@ def get_themealdb_recipes(ingredient: str, limit: int | None = None):
         )
         seen.add(normalized_name)
 
-    _RECIPE_CACHE[cache_key] = (now, [dict(recipe) for recipe in result])
     return result
 
 
@@ -1047,7 +1220,7 @@ def get_alerts(user_id: int | None = None):
             })
 
         # Alertes nutritionnelles du jour.
-        if user and all([user.age is not None, user.weight is not None, user.height is not None, user.sex, user.activity, user.goal]):
+        if is_complete_profile(user):
             nutrition = compute_bmr_tdee(user)
             totals = {
                 "Calories": (sum(float(x.calories or 0) for x in intakes), nutrition["target_calories"], "kcal"),

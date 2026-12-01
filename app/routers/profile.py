@@ -5,7 +5,7 @@ from app.core.dependencies import get_current_user
 from app.core.metabolism import compute_bmr_tdee
 from app.db.database import get_db
 from app.db.models import UserDB
-from app.models.profile import ProfileUpdate
+from app.models.profile import ProfileUpdate, is_complete_profile
 
 router = APIRouter(prefix="/profile", tags=["Profile"])
 
@@ -23,7 +23,7 @@ def _serialize(user: UserDB) -> dict:
 
 def _with_nutrition(user: UserDB) -> dict:
     data = _serialize(user)
-    if all([user.age, user.weight, user.height, user.sex, user.activity, user.goal]):
+    if is_complete_profile(user):
         data["nutrition"] = compute_bmr_tdee(user)
     return data
 

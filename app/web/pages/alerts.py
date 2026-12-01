@@ -2,9 +2,9 @@ from html import escape
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
+from app.core.session import current_user_id
 from app.web.data import get_alerts
 from app.web.layout import require_auth, render_page
-from app.web.pages.fridge import get_user_id_from_cookie
 
 router = APIRouter()
 
@@ -64,4 +64,4 @@ def alerts_page(request: Request):
     redirect = require_auth(request)
     if redirect:
         return redirect
-    return render_page("Alertes", "/alerts", _alerts_body(get_user_id_from_cookie(request)), request)
+    return render_page("Alertes", "/alerts", _alerts_body(current_user_id(request)), request)

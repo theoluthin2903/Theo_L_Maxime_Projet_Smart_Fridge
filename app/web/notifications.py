@@ -1,5 +1,7 @@
 from datetime import datetime
 
+from sqlalchemy.exc import IntegrityError
+
 from app.db.database import SessionLocal
 from app.db.models import NotificationDB
 from app.web.data import get_alerts
@@ -10,6 +12,7 @@ def sync_notifications(user_id: int) -> int:
     alerts = [a for a in get_alerts(user_id) if a.get("level") != "success"]
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     created = 0
+    seen = set()
     with SessionLocal() as db:
         for alert in alerts:
             # Le titre/badge/message identifient l'événement courant. Quand l'état
@@ -20,6 +23,10 @@ def sync_notifications(user_id: int) -> int:
                 str(alert.get("title", "")),
                 str(alert.get("message", "")),
             ])[:900]
+            # Deux produits identiques donnent la même alerte : une seule notification.
+            if source_key in seen:
+                continue
+            seen.add(source_key)
             exists = db.query(NotificationDB).filter(
                 NotificationDB.user_id == user_id,
                 NotificationDB.source_key == source_key,
@@ -38,7 +45,13 @@ def sync_notifications(user_id: int) -> int:
             ))
             created += 1
         if created:
-            db.commit()
+            try:
+                db.commit()
+            except IntegrityError:
+                # Une autre requête vient de les créer. S'il en manque une, elle
+                # sera ajoutée au prochain affichage.
+                db.rollback()
+                return 0
     return created
 
 

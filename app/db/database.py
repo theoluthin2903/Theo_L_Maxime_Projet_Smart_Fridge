@@ -54,6 +54,8 @@ def ensure_user_profile_columns():
             "activity": "VARCHAR",
             "goal": "VARCHAR",
             "is_admin": "INTEGER NOT NULL DEFAULT 0",
+            "session_key": "VARCHAR",
+            "password_level": "INTEGER",
         }
         for name, col_type in new_columns.items():
             if name not in columns:

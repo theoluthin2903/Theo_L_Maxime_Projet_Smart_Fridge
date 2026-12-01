@@ -118,7 +118,7 @@ Table names come from model declarations. For exact columns and constraints, con
 3. Install dependencies. The inspected archive contains `requirements-supabase.txt` but **no root `requirements.txt`**. The README command (`pip install -r requirements.txt`) therefore will not work as written for this archive. At minimum, run:
 
    ```powershell
-   python -m pip install fastapi uvicorn sqlalchemy python-dotenv "psycopg[binary]" requests python-multipart passlib bcrypt python-jose deep-translator
+   python -m pip install fastapi uvicorn sqlalchemy python-dotenv "psycopg[binary]" requests python-multipart passlib bcrypt PyJWT
    python -m pip install -r requirements-supabase.txt
    ```
 

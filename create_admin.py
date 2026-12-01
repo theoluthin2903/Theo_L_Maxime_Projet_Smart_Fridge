@@ -1,32 +1,35 @@
 import getpass
 import sys
 
-from app.core.security import hash_password
+from app.core.session import set_password
 from app.db.database import Base, engine, SessionLocal
 from app.db.models import UserDB
+from app.models.auth import MIN_ADMIN_PASSWORD_LENGTH, check_password, normalize_email
 
 
 def main():
-    email = (sys.argv[1] if len(sys.argv) > 1 else input("Email administrateur : ")).strip().lower()
-    if not email:
-        print("Email invalide.")
-        raise SystemExit(1)
-
-    password = getpass.getpass("Mot de passe administrateur (6 caractères minimum) : ")
-    if len(password) < 6:
-        print("Le mot de passe doit contenir au moins 6 caractères.")
+    raw_email = sys.argv[1] if len(sys.argv) > 1 else input("Email administrateur : ")
+    try:
+        email = normalize_email(raw_email)
+        password = check_password(
+            getpass.getpass(f"Mot de passe administrateur ({MIN_ADMIN_PASSWORD_LENGTH} caractères minimum) : "),
+            admin=True,
+        )
+    except ValueError as exc:
+        print(exc)
         raise SystemExit(1)
 
     Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
         user = db.query(UserDB).filter(UserDB.email == email).first()
         if user:
-            user.hashed_password = hash_password(password)
+            set_password(user, password)
             user.is_admin = 1
             db.commit()
             print(f"Le compte {email} est maintenant administrateur.")
         else:
-            user = UserDB(email=email, hashed_password=hash_password(password), is_admin=1)
+            user = UserDB(email=email, is_admin=1)
+            set_password(user, password)
             db.add(user)
             db.commit()
             print(f"Compte administrateur créé : {email}")

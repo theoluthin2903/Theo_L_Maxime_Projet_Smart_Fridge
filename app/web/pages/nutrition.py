@@ -3,28 +3,16 @@ from html import escape
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
-from jose import JWTError, jwt
 from sqlalchemy import func
 
-from app.core.jwt import ALGORITHM, SECRET_KEY
 from app.core.metabolism import compute_bmr_tdee
+from app.core.session import current_user_id
 from app.db.database import SessionLocal
 from app.db.models import NutritionIntakeDB, RecipeLeftoverDB, UserDB
-from app.web.layout import get_token_from_request, require_auth, render_page
+from app.models.profile import is_complete_profile
+from app.web.layout import require_auth, render_page
 
 router = APIRouter()
-
-
-def get_user_id(request: Request):
-    token = get_token_from_request(request)
-    if not token:
-        return None
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id = payload.get("sub")
-        return int(user_id) if user_id is not None else None
-    except (JWTError, ValueError, TypeError):
-        return None
 
 
 def progress(value, target):
@@ -161,7 +149,7 @@ def nutrition_page(request: Request):
     if redirect:
         return redirect
 
-    user_id = get_user_id(request)
+    user_id = current_user_id(request)
     today = date.today().isoformat()
     try:
         period_days = int(request.query_params.get("period", "7"))
@@ -200,7 +188,7 @@ def nutrition_page(request: Request):
         )
 
     nutrition = None
-    if user and all([user.age is not None, user.weight is not None, user.height is not None, user.sex, user.activity, user.goal]):
+    if is_complete_profile(user):
         nutrition = compute_bmr_tdee(user)
 
     total_calories = sum(float(x.calories or 0) for x in intakes)

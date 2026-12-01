@@ -1,23 +1,59 @@
+import math
 from datetime import datetime
 
-from sqlalchemy import Column, Float, Integer, String, Text, UniqueConstraint, event
+from sqlalchemy import Column, Float, Integer, String, Text, TypeDecorator, UniqueConstraint, event
 
+from app.core.security import new_session_key
 from app.db.database import Base
+
+
+class FiniteFloat(TypeDecorator):
+    """Nombre décimal sans infini ni NaN.
+
+    Refuse ces valeurs à l'écriture. À la lecture, remplace celles enregistrées avant
+    ce contrôle, car elles faisaient planter les pages. Le type en base reste FLOAT."""
+    impl = Float
+    cache_ok = True
+
+    def __init__(self, fallback=0.0):
+        super().__init__()
+        self.fallback = fallback
+
+    @property
+    def python_type(self):
+        return float
+
+    def process_bind_param(self, value, dialect):
+        if value is not None and not math.isfinite(value):
+            raise ValueError("Nombre infini ou invalide")
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is not None and not math.isfinite(value):
+            return self.fallback
+        return value
 
 
 class UserDB(Base):
     __tablename__ = "users"
+    # SQLite : ne réattribue jamais l'id d'un compte supprimé (bases créées après cet ajout).
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
     email = Column(String, unique=True, index=True)
     hashed_password = Column(String)
     age = Column(Integer, nullable=True)
-    weight = Column(Float, nullable=True)
-    height = Column(Float, nullable=True)
+    weight = Column(FiniteFloat(fallback=None), nullable=True)
+    height = Column(FiniteFloat(fallback=None), nullable=True)
     sex = Column(String, nullable=True)
     activity = Column(String, nullable=True)
     goal = Column(String, nullable=True)
     is_admin = Column(Integer, nullable=False, default=0)
+    # Vide pour les anciens comptes : la clé est alors créée à la prochaine connexion.
+    session_key = Column(String, nullable=True, default=new_session_key)
+    # Règles respectées par le mot de passe : 0 aucune, 1 utilisateur, 2 administrateur.
+    # Vide pour les anciens comptes : calculé à la prochaine connexion.
+    password_level = Column(Integer, nullable=True)
 
 
 class FridgeItemDB(Base):
@@ -47,10 +83,10 @@ class DailyLogDB(Base):
     user_id = Column(Integer, nullable=False, index=True)
     log_date = Column(String, nullable=False, index=True)
     fridge_snapshot = Column(Text, nullable=False, default="[]")
-    total_calories = Column(Float, default=0)
-    total_proteines = Column(Float, default=0)
-    total_glucides = Column(Float, default=0)
-    total_lipides = Column(Float, default=0)
+    total_calories = Column(FiniteFloat, default=0)
+    total_proteines = Column(FiniteFloat, default=0)
+    total_glucides = Column(FiniteFloat, default=0)
+    total_lipides = Column(FiniteFloat, default=0)
     created_at = Column(String, nullable=False)
 
 
@@ -78,11 +114,11 @@ class NutritionIntakeDB(Base):
     user_id = Column(Integer, nullable=False, index=True)
     meal_id = Column(String, nullable=True, index=True)
     recipe_name = Column(String, nullable=False)
-    consumed_percent = Column(Float, nullable=False, default=100)
-    calories = Column(Float, default=0)
-    proteines = Column(Float, default=0)
-    glucides = Column(Float, default=0)
-    lipides = Column(Float, default=0)
+    consumed_percent = Column(FiniteFloat, nullable=False, default=100)
+    calories = Column(FiniteFloat, default=0)
+    proteines = Column(FiniteFloat, default=0)
+    glucides = Column(FiniteFloat, default=0)
+    lipides = Column(FiniteFloat, default=0)
     consumed_at = Column(String, nullable=False, index=True)
 
 
@@ -96,11 +132,11 @@ class RecipeLeftoverDB(Base):
     user_id = Column(Integer, nullable=False, index=True)
     meal_id = Column(String, nullable=False, index=True)
     recipe_name = Column(String, nullable=False)
-    remaining_percent = Column(Float, nullable=False, default=0)
-    calories_remaining = Column(Float, default=0)
-    proteines_remaining = Column(Float, default=0)
-    glucides_remaining = Column(Float, default=0)
-    lipides_remaining = Column(Float, default=0)
+    remaining_percent = Column(FiniteFloat, nullable=False, default=0)
+    calories_remaining = Column(FiniteFloat, default=0)
+    proteines_remaining = Column(FiniteFloat, default=0)
+    glucides_remaining = Column(FiniteFloat, default=0)
+    lipides_remaining = Column(FiniteFloat, default=0)
     created_at = Column(String, nullable=False)
     updated_at = Column(String, nullable=False)
 
@@ -124,7 +160,7 @@ class MealPlanConsumptionDB(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, nullable=False, index=True)
     meal_plan_id = Column(Integer, nullable=False, index=True)
-    consumed_percent = Column(Float, nullable=False, default=100)
+    consumed_percent = Column(FiniteFloat, nullable=False, default=100)
     consumed_at = Column(String, nullable=False, index=True)
 
 
@@ -133,10 +169,10 @@ class RecipeNutritionCacheDB(Base):
 
     meal_id = Column(String, primary_key=True)
     recipe_name = Column(String, nullable=False)
-    calories = Column(Float, default=0)
-    proteines = Column(Float, default=0)
-    glucides = Column(Float, default=0)
-    lipides = Column(Float, default=0)
+    calories = Column(FiniteFloat, default=0)
+    proteines = Column(FiniteFloat, default=0)
+    glucides = Column(FiniteFloat, default=0)
+    lipides = Column(FiniteFloat, default=0)
     estimated = Column(Integer, nullable=False, default=0)
     updated_at = Column(String, nullable=False)
 
@@ -154,6 +190,38 @@ class NotificationDB(Base):
     source_key = Column(String, nullable=False)
     is_read = Column(Integer, nullable=False, default=0, index=True)
     created_at = Column(String, nullable=False)
+
+
+class ProcessedRequestDB(Base):
+    """Envois de formulaire déjà traités : un double clic ne compte qu'une fois."""
+    __tablename__ = "processed_requests"
+    __table_args__ = (UniqueConstraint("user_id", "request_key", name="uq_processed_request"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, nullable=False, index=True)
+    request_key = Column(String, nullable=False)
+    created_at = Column(String, nullable=False)
+
+
+class RateCounterDB(Base):
+    """Compteurs de limites, partagés entre les processus (voir shared_limits.py)."""
+    __tablename__ = "rate_counters"
+
+    key = Column(String, primary_key=True)
+    used = Column(Integer, nullable=False)
+    window_end = Column(FiniteFloat, nullable=False, index=True)
+
+
+class PendingRegistrationDB(Base):
+    """Inscriptions à confirmer par email. Le compte n'existe pas encore : plusieurs
+    inscriptions avec le même email n'ont donc aucun effet les unes sur les autres."""
+    __tablename__ = "pending_registrations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    token_hash = Column(String, nullable=False, unique=True, index=True)
+    email = Column(String, nullable=False, index=True)
+    hashed_password = Column(String, nullable=False)
+    expires_at = Column(FiniteFloat, nullable=False, index=True)
 
 
 class AdminLogDB(Base):

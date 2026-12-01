@@ -92,15 +92,40 @@ Le détail est dans [`SECURITE-LISEZ-MOI.md`](./SECURITE-LISEZ-MOI.md).
    ```
    L'application est alors accessible sur [http://127.0.0.1:8000].
 
+## 🎨 Modifier le style
+
+Le CSS Tailwind est généré dans `static/tailwind.css`. Après avoir ajouté ou modifié des classes Tailwind, régénérez-le depuis la racine du projet (Node.js nécessaire), puis ajoutez le fichier au commit :
+
+```bash
+npx --yes tailwindcss@3.4.17 -c tools/tailwind/tailwind.config.js -i tools/tailwind/input.css -o static/tailwind.css --minify
+```
+
+## 🔒 Réglages de production
+
+À définir dans les variables d'environnement de l'hébergeur (détails dans `.env.example`) :
+
+- `TRUST_PROXY=1` sur Scalingo : sans ce réglage, tous les visiteurs peuvent partager les mêmes limites de connexion et d'inscription.
+- `ALLOWED_HOSTS` : les domaines du site, si vous n'utilisez pas seulement celui de Scalingo indiqué plus bas.
+- `SMTP_HOST`, `SMTP_FROM` et `APP_BASE_URL` (puis `SMTP_USER` et `SMTP_PASSWORD` si votre service les demande) : activent la confirmation des inscriptions par email et les liens pour les nouveaux appareils. Testez l'envoi avant la mise en ligne : si les emails ne partent pas, personne ne peut s'inscrire.
+- `ENABLE_DOCS` : à laisser vide. En local, `ENABLE_DOCS=1` ouvre la documentation de l'API sur `/docs`.
+
 ## 👑 Créer un compte administrateur
 
 ```bash
 python create_admin.py
 ```
 
-Le mot de passe ne s'affiche pas pendant la saisie dans le terminal : tapez-le normalement puis appuyez sur Entrée.
+Le mot de passe doit contenir au moins 12 caractères, dont une lettre et un chiffre. Il ne s'affiche pas pendant la saisie dans le terminal : tapez-le normalement puis appuyez sur Entrée.
 
 Connectez-vous ensuite avec ce compte et rendez-vous sur `/admin` pour accéder au panneau d'administration.
+
+## 🧹 Données des anciens comptes supprimés
+
+```bash
+python cleanup_orphans.py
+```
+
+Cette commande compte les données restantes, sans en supprimer. Comme le site, elle utilise la base du fichier `.env` et y ajoute les tables et colonnes manquantes. Avant de les supprimer définitivement avec `--apply`, sauvegardez la base et arrêtez le site.
 
 ## ☁️ Migration vers Supabase
 
